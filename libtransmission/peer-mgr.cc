@@ -618,6 +618,28 @@ public:
         return peer_info;
     }
 
+    [[nodiscard]] bool client_wants_piece(tr_piece_index_t const piece) const
+    {
+        // magnet links have no pieces until their metainfo arrives
+        return piece < tor->piece_count() && tor->piece_is_wanted(piece) && !tor->has_piece(piece);
+    }
+
+    // show interest in a peer iff it has a piece that we want
+    void update_interest(tr_peerMsgs* const msgs) const
+    {
+        if (tor->is_done() || !tor->client_can_download())
+        {
+            return;
+        }
+
+        auto const is_interesting = [this, msgs](tr_piece_index_t const piece)
+        {
+            return msgs->has_piece(piece) && client_wants_piece(piece);
+        };
+        auto const pieces = std::views::iota(tr_piece_index_t{}, tor->piece_count());
+        msgs->set_interested(msgs->is_seed() || std::ranges::any_of(pieces, is_interesting));
+    }
+
     static void peer_callback_bt(tr_peerMsgs* const msgs, tr_peer_event const& event, void* const vs)
     {
         TR_ASSERT(msgs != nullptr);
@@ -654,11 +676,16 @@ public:
         case tr_peer_event::Type::ClientGotHave:
             s->got_have(s->tor, event.pieceIndex);
             s->mark_all_upload_only_flag_dirty();
+            if (s->tor->client_can_download() && s->client_wants_piece(event.pieceIndex))
+            {
+                msgs->set_interested(true);
+            }
             break;
 
         case tr_peer_event::Type::ClientGotHaveAll:
             s->got_have_all(s->tor);
             s->mark_all_upload_only_flag_dirty();
+            s->update_interest(msgs);
             break;
 
         case tr_peer_event::Type::ClientGotHaveNone:
@@ -668,6 +695,7 @@ public:
         case tr_peer_event::Type::ClientGotBitfield:
             s->got_bitfield(s->tor, msgs->has());
             s->mark_all_upload_only_flag_dirty();
+            s->update_interest(msgs);
             break;
 
         case tr_peer_event::Type::ClientGotChoke:
@@ -2102,57 +2130,12 @@ namespace
 {
 namespace update_interest_helpers
 {
-/* does this peer have any pieces that we want? */
-[[nodiscard]] bool isPeerInteresting(
-    tr_torrent const* const tor,
-    std::vector<bool> const& piece_is_interesting,
-    tr_peerMsgs const* const peer)
-{
-    /* these cases should have already been handled by the calling code... */
-    TR_ASSERT(!tor->is_done());
-    TR_ASSERT(tor->client_can_download());
-
-    if (peer->is_seed())
-    {
-        return true;
-    }
-
-    for (tr_piece_index_t i = 0; i < tor->piece_count(); ++i)
-    {
-        if (piece_is_interesting[i] && peer->has_piece(i))
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 // determine which peers to show interest in
-void updateInterest(tr_swarm* swarm)
+void updateInterest(tr_swarm const* const swarm)
 {
-    // sometimes this function isn't necessary
-    auto const* const tor = swarm->tor;
-    if (tor->is_done() || !tor->client_can_download())
+    for (auto const& peer : swarm->peers)
     {
-        return;
-    }
-
-    if (auto const& peers = swarm->peers; !std::empty(peers))
-    {
-        auto const n = tor->piece_count();
-
-        // build a bitfield of interesting pieces...
-        auto piece_is_interesting = std::vector<bool>(n);
-        for (tr_piece_index_t i = 0U; i < n; ++i)
-        {
-            piece_is_interesting[i] = tor->piece_is_wanted(i) && !tor->has_piece(i);
-        }
-
-        for (auto const& peer : peers)
-        {
-            peer->set_interested(isPeerInteresting(tor, piece_is_interesting, peer.get()));
-        }
+        swarm->update_interest(peer.get());
     }
 }
 } // namespace update_interest_helpers
