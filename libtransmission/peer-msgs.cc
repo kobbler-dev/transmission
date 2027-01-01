@@ -589,7 +589,7 @@ private:
     }
 
     // how many blocks could we request from this peer right now?
-    [[nodiscard]] size_t max_available_reqs() const;
+    [[nodiscard]] size_t max_available_reqs();
 
     void update_desired_request_count()
     {
@@ -2270,7 +2270,7 @@ bool tr_peerMsgsImpl::is_valid_request(peer_request const& req) const
     return true;
 }
 
-size_t tr_peerMsgsImpl::max_available_reqs() const
+size_t tr_peerMsgsImpl::max_available_reqs()
 {
     if (tor_.is_done() || !tor_.has_metainfo() || !tor_.client_can_download() || client_is_choked() || !client_is_interested())
     {
@@ -2297,15 +2297,13 @@ size_t tr_peerMsgsImpl::max_available_reqs() const
 
     // use this desired rate to figure out how
     // many requests we should send to this peer
-    auto const is_sequential = tor_.is_sequential_download();
-    auto const queue_msec = static_cast<uint64_t>(request_timer_.queue_duration(is_sequential).count());
-    size_t const floor = request_timer_.min_queue_size(is_sequential);
-    size_t const estimated_blocks_in_period = rate.base_quantity() * queue_msec / 1000U / tr_block_info::BlockSize;
-    auto const ceil = peer_reqq_.value_or(PeerReqQDefault);
+    auto const n_wanted = request_timer_.queue_size(
+        rate.base_quantity(),
+        tor_.is_sequential_download(),
+        tr::PeerRequestTimer::Clock::now());
 
-    // - Don't use std::clamp as `ceil` can be smaller than `floor`
-    // - Peer-supplied ReqQ should take the highest priority
-    return std::min(ceil, std::max(estimated_blocks_in_period, floor));
+    // Peer-supplied ReqQ should take the highest priority
+    return std::min(peer_reqq_.value_or(PeerReqQDefault), n_wanted);
 }
 
 } // namespace

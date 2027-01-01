@@ -54,7 +54,7 @@ protected:
         SessionTest::TearDown();
     }
 
-    void connectPeer(tr_torrent* const tor)
+    void connectPeer(tr_torrent* const tor, bool const supports_fast = true)
     {
         tr_torrentStart(tor);
         ASSERT_TRUE(waitFor([tor]() { return tr_torrentStat(tor).activity == TR_STATUS_DOWNLOAD; }, 5s));
@@ -74,7 +74,7 @@ protected:
             });
 
         auto handshake = "\023BitTorrent protocol"s;
-        handshake.append("\0\0\0\0\0\0\0\4"sv); // supports the Fast Extension
+        handshake.append(supports_fast ? "\0\0\0\0\0\0\0\4"sv : "\0\0\0\0\0\0\0\0"sv);
         auto const& info_hash = tor->info_hash();
         handshake.append(reinterpret_cast<char const*>(std::data(info_hash)), std::size(info_hash));
         handshake.append("-XX0000-000000000000"sv);
@@ -99,6 +99,11 @@ protected:
         sendMessage(MessageId::Have, toBigEndian(piece));
     }
 
+    void sendChoke() const
+    {
+        sendMessage(MessageId::Choke, {});
+    }
+
     void sendUnchoke() const
     {
         sendMessage(MessageId::Unchoke, {});
@@ -117,6 +122,28 @@ protected:
         auto payload = toBigEndian(request.piece) + toBigEndian(request.offset);
         payload.append(request.length, '\0');
         sendMessage(MessageId::Piece, payload);
+    }
+
+    void sendReject(BlockRequest const& request) const
+    {
+        sendMessage(MessageId::Reject, toBigEndian(request.piece) + toBigEndian(request.offset) + toBigEndian(request.length));
+    }
+
+    [[nodiscard]] static bool isSameBlock(BlockRequest const& a, BlockRequest const& b)
+    {
+        return a.piece == b.piece && a.offset == b.offset;
+    }
+
+    // Long enough for a sequential request to time out.
+    void waitOutSequentialTimeout()
+    {
+        EXPECT_FALSE(waitFor(
+            [this]()
+            {
+                readFromClient();
+                return HasFatalFailure();
+            },
+            PeerRequestTimer::SequentialTimeout + 1s));
     }
 
     // Reads what the client sent since the last call.
@@ -166,7 +193,7 @@ protected:
     }
 
     std::vector<BlockRequest> requests_;
-    size_t n_cancels_ = 0U;
+    std::vector<BlockRequest> cancels_;
 
     [[nodiscard]] static tr_bitfield bitfieldOf(tr_torrent const* const tor, tr_piece_index_t const piece)
     {
@@ -190,6 +217,7 @@ protected:
 private:
     enum class MessageId : uint8_t
     {
+        Choke = 0,
         Unchoke = 1,
         Have = 4,
         Bitfield = 5,
@@ -197,6 +225,7 @@ private:
         Piece = 7,
         Cancel = 8,
         HaveAll = 14,
+        Reject = 16,
     };
 
     static auto constexpr HandshakeLen = size_t{ 68U };
@@ -210,17 +239,16 @@ private:
 
         auto const id = static_cast<MessageId>(unread_.to_uint8());
         auto const payload_len = len - 1U;
-        if (id == MessageId::Request)
+        if (id == MessageId::Request || id == MessageId::Cancel)
         {
             auto request = BlockRequest{};
             request.piece = unread_.to_uint32();
             request.offset = unread_.to_uint32();
             request.length = unread_.to_uint32();
-            requests_.push_back(request);
+            (id == MessageId::Request ? requests_ : cancels_).push_back(request);
             return;
         }
 
-        n_cancels_ += id == MessageId::Cancel ? 1U : 0U;
         unread_.drain(payload_len);
     }
 
@@ -238,9 +266,17 @@ private:
         sendToClient(message);
     }
 
-    void sendToClient(std::string_view const bytes) const
+    void sendToClient(std::string_view bytes) const
     {
-        EXPECT_EQ(static_cast<int>(std::size(bytes)), send(remote_, std::data(bytes), std::size(bytes), 0));
+        // A socket buffer may be smaller than a block.
+        EXPECT_TRUE(waitFor(
+            [this, &bytes]()
+            {
+                auto const n_sent = send(remote_, std::data(bytes), std::size(bytes), 0);
+                bytes.remove_prefix(n_sent > 0 ? static_cast<size_t>(n_sent) : 0U);
+                return std::empty(bytes);
+            },
+            5s));
     }
 
     tr_socket_t remote_ = TR_BAD_SOCKET;
@@ -348,7 +384,7 @@ TEST_F(PeerMsgsTest, sequentialDownloadRequestsMoreOncePeerAnswers)
 
     sendBlock(requests_.front());
     EXPECT_TRUE(waitForRequests(1U + PeerRequestTimer::SequentialMinQueueSize));
-    EXPECT_EQ(0U, n_cancels_);
+    EXPECT_TRUE(std::empty(cancels_));
 }
 
 TEST_F(PeerMsgsTest, sequentialDownloadRetriesAfterTimeout)
@@ -365,10 +401,57 @@ TEST_F(PeerMsgsTest, sequentialDownloadRetriesAfterTimeout)
         [this]()
         {
             readFromClient();
-            return HasFatalFailure() || n_cancels_ == 1U;
+            return HasFatalFailure() || std::size(cancels_) == 1U;
         },
         PeerRequestTimer::SequentialTimeout + Promptly));
     EXPECT_TRUE(waitForRequests(2U));
+}
+
+TEST_F(PeerMsgsTest, normalDownloadKeepsLongQueueAndTimeout)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    ASSERT_NO_FATAL_FAILURE(connectPeer(tor));
+
+    sendHaveAll();
+    sendUnchoke();
+
+    EXPECT_TRUE(waitForRequests(PeerRequestTimer::MinQueueSize));
+    waitOutSequentialTimeout();
+    EXPECT_EQ(PeerRequestTimer::MinQueueSize, std::size(requests_));
+    EXPECT_TRUE(std::empty(cancels_));
+}
+
+TEST_F(PeerMsgsTest, rejectedRequestDoesNotTimeOut)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    ASSERT_NO_FATAL_FAILURE(connectPeer(tor));
+
+    sendHaveAll();
+    sendUnchoke();
+    ASSERT_TRUE(waitForRequests(1U));
+    auto const rejected = requests_.front();
+    sendReject(rejected);
+
+    waitOutSequentialTimeout();
+    EXPECT_TRUE(std::ranges::none_of(cancels_, [&rejected](auto const& cancel) { return isSameBlock(cancel, rejected); }));
+}
+
+TEST_F(PeerMsgsTest, chokeDiscardsRequestsWithoutFastExtension)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    ASSERT_NO_FATAL_FAILURE(connectPeer(tor, false));
+
+    auto everything = tr_bitfield{ tor->piece_count() };
+    everything.set_has_all();
+    sendBitfield(everything);
+    sendUnchoke();
+    ASSERT_TRUE(waitForRequests(1U));
+    sendChoke();
+
+    waitOutSequentialTimeout();
+    EXPECT_TRUE(std::empty(cancels_));
 }
 
 } // namespace tr::test
