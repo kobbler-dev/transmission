@@ -366,6 +366,14 @@ constexpr struct
 
 } // namespace
 
+namespace
+{
+namespace update_interest_helpers
+{
+void updateInterest(tr_swarm* swarm);
+} // namespace update_interest_helpers
+} // namespace
+
 /** @brief Opaque, per-torrent data structure for peer connection information */
 class tr_swarm
 {
@@ -659,6 +667,7 @@ public:
         case tr_peer_event::Type::ClientGotHaveAll:
             s->got_have_all(s->tor);
             s->mark_all_upload_only_flag_dirty();
+            update_interest_helpers::updateInterest(s);
             break;
 
         case tr_peer_event::Type::ClientGotHaveNone:
@@ -668,6 +677,7 @@ public:
         case tr_peer_event::Type::ClientGotBitfield:
             s->got_bitfield(s->tor, msgs->has());
             s->mark_all_upload_only_flag_dirty();
+            update_interest_helpers::updateInterest(s);
             break;
 
         case tr_peer_event::Type::ClientGotChoke:
