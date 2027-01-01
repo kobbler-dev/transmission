@@ -31,6 +31,7 @@
 #include "libtransmission/announcer.h"
 #include "libtransmission/bep55-holepunch.h"
 #include "libtransmission/bep55-introducer-store.h"
+#include "libtransmission/bitfield.h"
 #include "libtransmission/block-info.h" // tr_block_info
 #include "libtransmission/clients.h"
 #include "libtransmission/crypto-utils.h"
@@ -618,26 +619,35 @@ public:
         return peer_info;
     }
 
-    [[nodiscard]] bool client_wants_piece(tr_piece_index_t const piece) const
+    // Show interest in exactly those peers that have a piece we need.
+    void update_interest()
     {
-        // magnet links have no pieces until their metainfo arrives
-        return piece < tor->piece_count() && tor->piece_is_wanted(piece) && !tor->has_piece(piece);
-    }
-
-    // show interest in a peer iff it has a piece that we want
-    void update_interest(tr_peerMsgs* const msgs) const
-    {
-        if (tor->is_done() || !tor->client_can_download())
+        if (!client_needs_pieces())
         {
             return;
         }
 
-        auto const is_interesting = [this, msgs](tr_piece_index_t const piece)
+        auto const needed = needed_pieces();
+        for (auto const& peer : peers)
         {
-            return msgs->has_piece(piece) && client_wants_piece(piece);
-        };
-        auto const pieces = std::views::iota(tr_piece_index_t{}, tor->piece_count());
-        msgs->set_interested(msgs->is_seed() || std::ranges::any_of(pieces, is_interesting));
+            peer->set_interested(needed.intersects(peer->has()));
+        }
+    }
+
+    void update_interest(tr_peerMsgs* const peer)
+    {
+        if (client_needs_pieces())
+        {
+            peer->set_interested(needed_pieces().intersects(peer->has()));
+        }
+    }
+
+    void on_peer_gained_piece(tr_peerMsgs* const peer, tr_piece_index_t const piece)
+    {
+        if (client_needs_pieces() && client_needs_piece(piece))
+        {
+            peer->set_interested(true);
+        }
     }
 
     static void peer_callback_bt(tr_peerMsgs* const msgs, tr_peer_event const& event, void* const vs)
@@ -676,10 +686,7 @@ public:
         case tr_peer_event::Type::ClientGotHave:
             s->got_have(s->tor, event.pieceIndex);
             s->mark_all_upload_only_flag_dirty();
-            if (s->tor->client_can_download() && s->client_wants_piece(event.pieceIndex))
-            {
-                msgs->set_interested(true);
-            }
+            s->on_peer_gained_piece(msgs, event.pieceIndex);
             break;
 
         case tr_peer_event::Type::ClientGotHaveAll:
@@ -792,6 +799,29 @@ public:
     };
 
 private:
+    [[nodiscard]] bool client_needs_pieces() const
+    {
+        return !tor->is_done() && tor->client_can_download();
+    }
+
+    [[nodiscard]] bool client_needs_piece(tr_piece_index_t const piece) const
+    {
+        return tor->piece_is_wanted(piece) && !tor->has_piece(piece);
+    }
+
+    [[nodiscard]] tr_bitfield needed_pieces() const
+    {
+        auto needed = tr_bitfield{ tor->piece_count() };
+        for (tr_piece_index_t piece = 0U, n = tor->piece_count(); piece < n; ++piece)
+        {
+            if (client_needs_piece(piece))
+            {
+                needed.set(piece);
+            }
+        }
+        return needed;
+    }
+
     void rebuild_webseeds()
     {
         auto const n = tor->webseed_count();
@@ -2112,10 +2142,10 @@ std::vector<tr_peer_stat> tr_peerMgrPeerStats(tr_torrent const* tor)
     TR_ASSERT(tr_isTorrent(tor));
     TR_ASSERT(tor->swarm->manager != nullptr);
 
-    auto const peers = tor->swarm->peers;
-    auto ret = std::vector<tr_peer_stat>(std::size(peers));
-
     auto const lock = tor->unique_lock();
+
+    auto const& peers = tor->swarm->peers;
+    auto ret = std::vector<tr_peer_stat>(std::size(peers));
     auto const now = tr_time();
     auto const now_msec = tr_time_msec();
     std::ranges::transform(
@@ -2125,23 +2155,6 @@ std::vector<tr_peer_stat> tr_peerMgrPeerStats(tr_torrent const* tor)
 
     return ret;
 }
-
-namespace
-{
-namespace update_interest_helpers
-{
-// determine which peers to show interest in
-void updateInterest(tr_swarm const* const swarm)
-{
-    for (auto const& peer : swarm->peers)
-    {
-        swarm->update_interest(peer.get());
-    }
-}
-} // namespace update_interest_helpers
-} // namespace
-
-// ---
 
 namespace
 {
@@ -2330,7 +2343,6 @@ void rechokeUploads(tr_swarm* s, uint64_t const now)
 
 void tr_peerMgr::rechoke_pulse() const
 {
-    using namespace update_interest_helpers;
     using namespace rechoke_uploads_helpers;
 
     auto const lock = unique_lock();
@@ -2349,7 +2361,7 @@ void tr_peerMgr::rechoke_pulse() const
             if (auto* const swarm = tor->swarm; swarm->stats.peer_count > 0)
             {
                 rechokeUploads(swarm, now);
-                updateInterest(swarm);
+                swarm->update_interest();
             }
         }
     }
