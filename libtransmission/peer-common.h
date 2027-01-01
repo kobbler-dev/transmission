@@ -10,10 +10,8 @@
 #endif
 
 #include <array>
-#include <chrono>
 #include <cstddef> // size_t
 #include <cstdint> // uint8_t, uint32_t, uint64_t
-#include <optional>
 #include <string>
 
 #include "libtransmission/bitfield.h"
@@ -232,12 +230,6 @@ struct tr_peer
 
     // requests that have been made but haven't been fulfilled yet
     [[nodiscard]] virtual size_t active_req_count(tr_direction) const noexcept = 0;
-
-    // how long a block requested now is likely to take, if known
-    [[nodiscard]] virtual std::optional<std::chrono::milliseconds> delivery_time() const noexcept
-    {
-        return {};
-    }
 
     virtual void request_blocks(tr_block_span_t const* block_spans, size_t n_spans) = 0;
 

@@ -7,8 +7,6 @@
 #include <array>
 #include <cstddef>
 #include <functional>
-#include <iterator>
-#include <optional>
 #include <ranges>
 #include <utility>
 #include <vector>
@@ -72,15 +70,6 @@ Wishlist::Candidate::Candidate(tr_piece_index_t piece_in, tr_piece_index_t salt_
 
 // ---
 
-std::optional<tr_piece_index_t> Wishlist::next_piece(std::function<bool(tr_piece_index_t)> const& peer_has_piece) const
-{
-    auto const iter = std::ranges::find_if(
-        candidates_,
-        [&peer_has_piece](auto const& candidate)
-        { return candidate.replication != 0U && !std::empty(candidate.unrequested) && peer_has_piece(candidate.piece); });
-    return iter != std::end(candidates_) ? std::optional{ iter->piece } : std::nullopt;
-}
-
 std::vector<tr_block_span_t> Wishlist::next(
     size_t const n_wanted_blocks,
     std::function<bool(tr_piece_index_t)> const& peer_has_piece,
@@ -96,25 +85,6 @@ std::vector<tr_block_span_t> Wishlist::next(
     // to assign least priority pieces from the end
     auto const reverse = mediator_.is_sequential_download() && is_slow_peer;
     auto const n_candidates = std::size(candidates_);
-
-    if (n_skip > 0U)
-    {
-        auto n_available = size_t{};
-        for (auto const& candidate : candidates_)
-        {
-            if (n_available >= n_skip + n_wanted_blocks)
-            {
-                break;
-            }
-
-            if (candidate.replication != 0U && peer_has_piece(candidate.piece))
-            {
-                n_available += std::size(candidate.unrequested);
-            }
-        }
-
-        n_skip = std::min(n_skip, n_available - std::min(n_available, n_wanted_blocks));
-    }
 
     auto blocks = small::vector<tr_block_index_t>{};
     blocks.reserve(n_wanted_blocks);
