@@ -510,6 +510,11 @@ public:
         }
     }
 
+    [[nodiscard]] std::optional<std::chrono::milliseconds> delivery_time() const noexcept override
+    {
+        return request_timer_.delivery_time();
+    }
+
     void update_active()
     {
         update_active(tr_direction::ClientToPeer);
@@ -1564,6 +1569,7 @@ ReadResult tr_peerMsgsImpl::process_peer_message(uint8_t id, MessageReader& payl
             request_timer_.clear();
         }
 
+        request_timer_.forget_queue();
         update_active(tr_direction::PeerToClient);
         update_desired_request_count(); // set desired request count to 0
         break;
@@ -1911,6 +1917,10 @@ tr_error_code_t tr_peerMsgsImpl::client_got_block(std::span<uint8_t const> block
 
     active_requests.unset(block);
     request_timer_.on_received(block, tr::PeerRequestTimer::Clock::now());
+    if (tor_.is_sequential_download())
+    {
+        update_desired_request_count();
+    }
     publish(tr_peer_event::GotBlock(tor_.block_info(), block));
 
     return 0;
@@ -2297,10 +2307,7 @@ size_t tr_peerMsgsImpl::max_available_reqs()
 
     // use this desired rate to figure out how
     // many requests we should send to this peer
-    auto const n_wanted = request_timer_.queue_size(
-        rate.base_quantity(),
-        tor_.is_sequential_download(),
-        tr::PeerRequestTimer::Clock::now());
+    auto const n_wanted = request_timer_.queue_size(rate.base_quantity(), tor_.is_sequential_download());
 
     // Peer-supplied ReqQ should take the highest priority
     return std::min(peer_reqq_.value_or(PeerReqQDefault), n_wanted);

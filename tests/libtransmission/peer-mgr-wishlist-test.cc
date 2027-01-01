@@ -330,6 +330,52 @@ TEST_F(PeerMgrWishlistTest, sequentialDownloadSlowPeer)
     }
 }
 
+TEST_F(PeerMgrWishlistTest, skipsUrgentBlocks)
+{
+    auto mediator = MockMediator{};
+    mediator.is_sequential_download_ = true;
+    for (tr_piece_index_t piece = 0U; piece < 4U; ++piece)
+    {
+        mediator.block_span_[piece] = { .begin = piece * 100U, .end = (piece + 1U) * 100U };
+        mediator.piece_replication_[piece] = 1U;
+        mediator.client_wants_piece_.insert(piece);
+    }
+
+    auto wishlist = Wishlist{ mediator };
+    auto const peer_has_piece = [](tr_piece_index_t const piece)
+    {
+        return piece != 1U;
+    };
+    wishlist.on_sent_request({ .begin = 0U, .end = 100U });
+    EXPECT_EQ(3U, wishlist.next_piece(peer_has_piece)); // the last piece comes right after the first
+    wishlist.on_sent_request({ .begin = 300U, .end = 400U });
+    EXPECT_EQ(2U, wishlist.next_piece(peer_has_piece));
+
+    struct TestCase
+    {
+        size_t n_skip;
+        tr_block_index_t expected_begin;
+    };
+
+    // 100 blocks are left, and some of the last ones are better than none
+    for (auto const& [n_skip, expected_begin] : { TestCase{ 0U, 200U }, TestCase{ 30U, 230U }, TestCase{ 95U, 290U } })
+    {
+        auto const spans = wishlist.next(10U, peer_has_piece, false, n_skip);
+        ASSERT_EQ(1U, std::size(spans));
+        EXPECT_EQ(expected_begin, spans.front().begin);
+        EXPECT_EQ(expected_begin + 10U, spans.front().end);
+    }
+
+    wishlist.on_sent_request({ .begin = 200U, .end = 300U });
+    EXPECT_FALSE(wishlist.next_piece(peer_has_piece));
+    EXPECT_TRUE(std::empty(wishlist.next(10U, peer_has_piece, false, 5U)));
+
+    // skipping carries on into the next piece
+    auto const spans = Wishlist{ mediator }.next(10U, PeerHasAllPieces, false, 250U);
+    ASSERT_EQ(1U, std::size(spans));
+    EXPECT_EQ(150U, spans.front().begin);
+}
+
 TEST_F(PeerMgrWishlistTest, sequentialDownloadFromPiece)
 {
     auto const get_spans = [](size_t n_wanted)

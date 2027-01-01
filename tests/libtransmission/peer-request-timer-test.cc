@@ -3,9 +3,14 @@
 // or any future license endorsed by Mnemosyne LLC.
 // License text can be found in the licenses/ folder.
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
+#include <deque>
+#include <functional>
+#include <random>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -59,28 +64,90 @@ protected:
         return timer_.take_overdue(now_);
     }
 
-    // The queue size, in blocks, for a peer that sends this many blocks a second.
-    [[nodiscard]] size_t queueSize(uint64_t const blocks_per_second, bool const is_sequential = Sequential)
+    [[nodiscard]] size_t queueSize() const
     {
-        return timer_.queue_size(blocks_per_second * tr_block_info::BlockSize, is_sequential, now_);
+        return timer_.queue_size(0U, Sequential);
     }
 
-    // Worked out from how long a queue it leads to.
-    [[nodiscard]] PeerRequestTimer::Duration responseTime()
+    // Worked out from the timeout that it leads to.
+    void expectResponseTime(PeerRequestTimer::Duration const expected)
     {
-        return PeerRequestTimer::Duration{ queueSize(1000U) } - PeerRequestTimer::SequentialQueueDuration;
+        auto timer = timer_;
+        timer.clear();
+        timer.on_sent(1U, now_, Sequential);
+        auto const timeout = PeerRequestTimer::SequentialTimeout + 2 * expected;
+        EXPECT_EQ(Blocks{}, timer.take_overdue(now_ + timeout - 1ms));
+        EXPECT_EQ(Blocks{ 1U }, timer.take_overdue(now_ + timeout));
+    }
+
+    struct Transfer
+    {
+        int blocks_per_second = 0;
+        size_t longest_queue = 0U;
+        size_t n_overdue = 0U;
+    };
+
+    void startOver()
+    {
+        timer_ = {};
+        pending_.clear();
+        sent_last_ = now_;
+    }
+
+    // A peer that answers each request `latency()` after it arrives, in order,
+    // and can send this many blocks a second.
+    Transfer simulate(
+        std::function<PeerRequestTimer::Duration()> const& latency,
+        int const max_blocks_per_second,
+        std::chrono::seconds const duration)
+    {
+        auto transfer = Transfer{};
+        auto n_received = 0;
+        auto const end = now_ + duration;
+        while (now_ < end)
+        {
+            while (std::size(pending_) < queueSize())
+            {
+                sent_last_ = std::max(sent_last_ + 1000ms / max_blocks_per_second, now_ + latency());
+                pending_.emplace_back(next_block_, sent_last_);
+                send({ next_block_++ });
+            }
+
+            transfer.longest_queue = std::max(transfer.longest_queue, std::size(pending_));
+            now_ = pending_.front().second;
+            transfer.n_overdue += std::size(timer_.take_overdue(now_));
+            receive({ pending_.front().first });
+            pending_.pop_front();
+            ++n_received;
+        }
+
+        transfer.blocks_per_second = n_received / static_cast<int>(duration.count());
+        return transfer;
+    }
+
+    Transfer simulate(
+        PeerRequestTimer::Duration const latency,
+        int const max_blocks_per_second,
+        std::chrono::seconds const duration)
+    {
+        return simulate([latency]() { return latency; }, max_blocks_per_second, duration);
     }
 
     PeerRequestTimer timer_;
     PeerRequestTimer::Clock::time_point now_;
+
+    // what the simulated peer has yet to send, and when it will
+    std::deque<std::pair<tr_block_index_t, PeerRequestTimer::Clock::time_point>> pending_;
+    PeerRequestTimer::Clock::time_point sent_last_;
+    tr_block_index_t next_block_ = 1000U;
 };
 
 TEST_F(PeerRequestTimerTest, normalLimitsIgnoreResponseTime)
 {
     answerIn(2s);
 
-    EXPECT_EQ(32U, queueSize(0U, Normal));
-    EXPECT_EQ(1000U, queueSize(100U, Normal));
+    EXPECT_EQ(32U, timer_.queue_size(0U, Normal));
+    EXPECT_EQ(1000U, timer_.queue_size(100U * tr_block_info::BlockSize, Normal));
     send({ 1U }, Normal);
     EXPECT_EQ(Blocks{}, overdueAfter(24999ms));
     EXPECT_EQ(Blocks{ 1U }, overdueAfter(1ms));
@@ -88,78 +155,137 @@ TEST_F(PeerRequestTimerTest, normalLimitsIgnoreResponseTime)
 
 TEST_F(PeerRequestTimerTest, asksNewPeerForOneBlockUntilItAnswers)
 {
-    EXPECT_EQ(1U, queueSize(100U));
+    EXPECT_EQ(1U, queueSize());
     send({ 1U });
     EXPECT_EQ(Blocks{}, overdueAfter(2999ms));
     EXPECT_EQ(Blocks{ 1U }, overdueAfter(1ms));
-    EXPECT_EQ(1U, queueSize(100U));
+    EXPECT_EQ(1U, queueSize());
 
     answerIn(0ms);
-    EXPECT_EQ(4U, queueSize(0U));
-    EXPECT_EQ(100U, queueSize(100U));
+    EXPECT_EQ(PeerRequestTimer::SequentialQueueGrowth, queueSize());
 }
 
-TEST_F(PeerRequestTimerTest, limitsGrowWithResponseTime)
+TEST_F(PeerRequestTimerTest, queueHoldsOneSecondPlusResponseTime)
 {
-    answerIn(2s);
-
-    EXPECT_EQ(300U, queueSize(100U));
-    send({ 1U });
-    EXPECT_EQ(Blocks{}, overdueAfter(6999ms));
-    EXPECT_EQ(Blocks{ 1U }, overdueAfter(1ms));
-}
-
-TEST_F(PeerRequestTimerTest, responseTimeFollowsPeerUpAndDown)
-{
-    for (auto const response_time : { 100ms, 2000ms, 300ms })
+    struct TestCase
     {
-        answerIn(response_time);
-        EXPECT_EQ(response_time, responseTime());
+        PeerRequestTimer::Duration latency;
+        int blocks_per_second;
+        size_t longest_queue;
+    };
+
+    static auto constexpr TestCases = std::array{
+        TestCase{ .latency = 30ms, .blocks_per_second = 200, .longest_queue = 207U },
+        TestCase{ .latency = 2000ms, .blocks_per_second = 100, .longest_queue = 303U },
+        TestCase{ .latency = 5000ms, .blocks_per_second = 50, .longest_queue = 303U },
+        TestCase{ .latency = 0ms, .blocks_per_second = 4, .longest_queue = 9U },
+    };
+
+    for (auto const& [latency, blocks_per_second, longest_queue] : TestCases)
+    {
+        startOver();
+        answerIn(latency);
+        EXPECT_EQ(0U, simulate(latency, blocks_per_second, 90s).n_overdue);
+
+        auto const settled = simulate(latency, blocks_per_second, 300s);
+        EXPECT_LE(blocks_per_second * 3 / 4, settled.blocks_per_second);
+        EXPECT_GE(longest_queue, settled.longest_queue);
+        EXPECT_EQ(0U, settled.n_overdue);
     }
 }
 
-TEST_F(PeerRequestTimerTest, timeSpentInLongQueueIsNotResponseTime)
+TEST_F(PeerRequestTimerTest, queueFollowsPeersSpeed)
 {
-    answerIn(500ms);
+    for (auto const blocks_per_second : { 200, 100, 200 })
+    {
+        simulate(30ms, blocks_per_second, 30s);
+        auto const settled = simulate(30ms, blocks_per_second, 30s);
+        EXPECT_LE(blocks_per_second * 9 / 10, settled.blocks_per_second);
+        EXPECT_GE(static_cast<size_t>(blocks_per_second) * 11U / 10U, settled.longest_queue);
+    }
+}
+
+TEST_F(PeerRequestTimerTest, peerThatTakesLongerToAnswerKeepsItsSpeed)
+{
+    for (auto const latency : { 1060ms, 1100ms, 1200ms, 2000ms })
+    {
+        startOver();
+        simulate(30ms, 200, 30s);
+        simulate(latency, 200, 30s);
+        EXPECT_LE(180, simulate(latency, 200, 300s).blocks_per_second);
+    }
+}
+
+TEST_F(PeerRequestTimerTest, peerThatAnswersUnevenlyKeepsItsSpeed)
+{
+    auto rng = std::minstd_rand{ 1U };
+    for (auto const& [shortest, longest] : { std::pair{ 30, 1000 }, std::pair{ 30, 2000 }, std::pair{ 1000, 3000 } })
+    {
+        startOver();
+        auto const latency = [&rng, shortest, longest]()
+        {
+            return PeerRequestTimer::Duration{ shortest + static_cast<int>(rng() % static_cast<unsigned>(longest - shortest)) };
+        };
+        simulate(latency, 200, 30s);
+        EXPECT_LE(140, simulate(latency, 200, 600s).blocks_per_second);
+    }
+}
+
+TEST_F(PeerRequestTimerTest, peerThatGotSlowerIsNotOverloadedAfterForgettingItsQueue)
+{
+    simulate(50ms, 200, 30s);
+    now_ += 10min;
+
+    timer_.clear();
+    timer_.forget_queue();
+    pending_.clear();
+    EXPECT_EQ(1U, queueSize());
+    EXPECT_EQ(0U, simulate(50ms, 10, 30s).n_overdue);
+}
+
+TEST_F(PeerRequestTimerTest, responseTimeIsLongestOfThreeAnswersToShortQueue)
+{
+    for (auto const response_time : { 100ms, 900ms, 300ms })
+    {
+        answerIn(response_time);
+    }
+    expectResponseTime(900ms);
 
     send({ 1U, 2U, 3U, 4U, 5U });
-    now_ += 2s;
+    now_ += 1s;
     receive({ 5U });
-    EXPECT_EQ(500ms, responseTime());
-    receive({ 4U });
-    EXPECT_EQ(2s, responseTime());
+    expectResponseTime(900ms); // had to wait
 }
 
-TEST_F(PeerRequestTimerTest, shortensQueueToMeasureAgain)
+TEST_F(PeerRequestTimerTest, peerThatSlowsDownDoesNotGetItsOldQueueBack)
 {
-    answerIn(500ms);
-
-    EXPECT_EQ(150U, queueSize(100U));
-    now_ += 9999ms;
-    EXPECT_EQ(150U, queueSize(100U));
-    now_ += 1ms;
-    EXPECT_EQ(4U, queueSize(100U));
-
-    // The short queue lowered the rate, which takes the rate window to recover.
-    answerIn(1s);
-    EXPECT_EQ(200U, queueSize(2U));
-    now_ += 2999ms;
-    EXPECT_EQ(200U, queueSize(2U));
-    now_ += 1ms;
-    EXPECT_EQ(4U, queueSize(2U));
+    // The timer may be at any point between two measurements.
+    for (auto steady = 20s; steady < 80s; steady += 5s)
+    {
+        startOver();
+        simulate(300ms, 200, steady);
+        for (auto const blocks_per_second : { 180, 160, 140, 120, 100, 80, 60 })
+        {
+            simulate(300ms, blocks_per_second, 1s);
+        }
+        EXPECT_EQ(0U, simulate(300ms, 40, 60s).n_overdue) << steady.count();
+    }
 }
 
-TEST_F(PeerRequestTimerTest, measuresSlowPeerLessOften)
+TEST_F(PeerRequestTimerTest, shortQueueStaysShort)
 {
-    answerIn(3s);
-
-    now_ += 29999ms;
-    EXPECT_EQ(400U, queueSize(100U));
-    now_ += 1ms;
-    EXPECT_EQ(4U, queueSize(100U));
+    simulate(0ms, 1, 30s);
+    EXPECT_GE(4U, simulate(0ms, 1, 300s).longest_queue);
 }
 
-TEST_F(PeerRequestTimerTest, lateAnswerIsNotMeasured)
+TEST_F(PeerRequestTimerTest, slowFirstAnswerIsForgotten)
+{
+    answerIn(650ms);
+    simulate(30ms, 200, 10s);
+    EXPECT_GE(220U, simulate(30ms, 200, 10s).longest_queue);
+}
+
+TEST_F(PeerRequestTimerTest, lateAnswerDoesNotChangeLimits)
 {
     answerIn(1s);
 
@@ -168,12 +294,37 @@ TEST_F(PeerRequestTimerTest, lateAnswerIsNotMeasured)
     send({ 1U });
     now_ += 10ms;
     receive({ 1U });
-    EXPECT_EQ(4U, queueSize(1000U)); // still waiting to measure
+    EXPECT_EQ(1U, queueSize());
+    send({ 2U });
+    EXPECT_EQ(Blocks{}, overdueAfter(9999ms)); // still backed off
+}
+
+TEST_F(PeerRequestTimerTest, stalledPeerHoldsOneBlock)
+{
+    answerIn(0ms);
+    EXPECT_LT(1U, queueSize());
 
     send({ 1U });
-    now_ += 2s;
+    EXPECT_EQ(Blocks{ 1U }, overdueAfter(3s));
+    EXPECT_EQ(1U, queueSize());
+}
+
+TEST_F(PeerRequestTimerTest, deliveryTimeIncludesWaitBehindOtherRequests)
+{
+    EXPECT_FALSE(timer_.delivery_time());
+
+    send({ 1U, 2U });
+    now_ += 1s;
     receive({ 1U });
-    EXPECT_EQ(2s, responseTime());
+    EXPECT_EQ(1s, timer_.delivery_time());
+    now_ += 1s;
+    receive({ 2U });
+    EXPECT_EQ(2s, timer_.delivery_time());
+
+    send({ 3U });
+    EXPECT_EQ(Blocks{ 3U }, overdueAfter(25s));
+    receive({ 3U });
+    EXPECT_EQ(2s, timer_.delivery_time()); // too late to count
 }
 
 TEST_F(PeerRequestTimerTest, lateAnswerShowsThatPeerIsStillAnswering)
@@ -206,7 +357,7 @@ TEST_F(PeerRequestTimerTest, backsOffUntilPeerAnswersInTime)
         EXPECT_EQ(Blocks{}, overdueAfter(timeout - 1ms));
         EXPECT_EQ(Blocks{ 1U }, overdueAfter(1ms));
     }
-    EXPECT_EQ(1U, queueSize(100U));
+    EXPECT_EQ(1U, queueSize());
 
     answerIn(1s);
     send({ 2U });
@@ -311,7 +462,7 @@ TEST_F(PeerRequestTimerTest, clearForgetsTimedOutRequests)
     send({ 1U });
     now_ += 1s;
     receive({ 1U });
-    EXPECT_EQ(1s, responseTime());
+    expectResponseTime(1s);
 }
 
 } // namespace tr::test

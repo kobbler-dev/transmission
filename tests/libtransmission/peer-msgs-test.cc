@@ -398,7 +398,7 @@ TEST_F(PeerMsgsTest, sequentialDownloadRequestsMoreOncePeerAnswers)
     EXPECT_EQ(1U, std::size(requests_));
 
     sendBlock(requests_.front());
-    EXPECT_TRUE(waitForRequests(1U + PeerRequestTimer::SequentialMinQueueSize));
+    EXPECT_TRUE(waitForRequests(1U + PeerRequestTimer::SequentialQueueGrowth));
     EXPECT_TRUE(std::empty(cancels_));
 }
 

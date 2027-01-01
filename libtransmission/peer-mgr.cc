@@ -419,9 +419,15 @@ public:
         [[nodiscard]] auto next(
             size_t const n_wanted_blocks,
             std::function<bool(tr_piece_index_t)> const& peer_has_piece,
-            bool is_slow_peer = false)
+            bool is_slow_peer = false,
+            size_t const n_skip = 0U)
         {
-            return wishlist_.next(n_wanted_blocks, peer_has_piece, is_slow_peer);
+            return wishlist_.next(n_wanted_blocks, peer_has_piece, is_slow_peer, n_skip);
+        }
+
+        [[nodiscard]] auto next_piece(std::function<bool(tr_piece_index_t)> const& peer_has_piece) const
+        {
+            return wishlist_.next_piece(peer_has_piece);
         }
 
         [[nodiscard]] bool client_has_block(tr_block_index_t const block) const override
@@ -1305,23 +1311,69 @@ void tr_peerMgrFree(tr_peerMgr* manager)
  *    tr_peerMgrGetNextRequests() is called.
  */
 
+namespace
+{
+namespace get_next_requests_helpers
+{
+// Slow peers request blocks from the end, which are not urgent for streaming.
+[[nodiscard]] bool is_slow_peer(tr_peer const& peer)
+{
+    static auto constexpr CountSeconds = 2;
+    return peer.blocks_sent_to_client.count(tr_time(), CountSeconds) <= CountSeconds;
+}
+
+// How many blocks will quicker peers that have `piece` fetch before `peer` can deliver one?
+[[nodiscard]] size_t count_blocks_from_quicker_peers(tr_swarm const& swarm, tr_peer const& peer, tr_piece_index_t const piece)
+{
+    auto const delivery_time = peer.delivery_time();
+    if (!delivery_time)
+    {
+        return 0U;
+    }
+
+    auto n_bytes = uint64_t{};
+    auto const now = tr_time_msec();
+    for (auto const& other : swarm.peers)
+    {
+        auto const other_time = other->delivery_time();
+        if (other_time && *other_time < *delivery_time && !other->client_is_choked() && !is_slow_peer(*other) &&
+            other->has_piece(piece))
+        {
+            auto const head_start = static_cast<uint64_t>((*delivery_time - *other_time).count());
+            n_bytes += other->get_piece_speed(now, tr_direction::PeerToClient).base_quantity() * head_start / 1000U;
+        }
+    }
+
+    return n_bytes / tr_block_info::BlockSize;
+}
+} // namespace get_next_requests_helpers
+} // namespace
+
 std::vector<tr_block_span_t> tr_peerMgrGetNextRequests(tr_torrent* torrent, tr_peer const* peer, size_t numwant)
 {
+    using namespace get_next_requests_helpers;
+
     TR_ASSERT(!torrent->is_done());
 
     if (auto& controller = torrent->swarm->wishlist_controller)
     {
-        // check if peer is slow (< 1 block/s) in sequential mode.
-        // slow peer will request blocks from the end (not urgent for streaming)
-        bool is_slow_peer = false;
-        if (torrent->is_sequential_download())
+        auto const is_slow = torrent->is_sequential_download() && is_slow_peer(*peer);
+        auto const peer_has_piece = [peer](tr_piece_index_t const piece)
         {
-            static auto constexpr CountSeconds = 2;
-            auto const blocks_received = peer->blocks_sent_to_client.count(tr_time(), CountSeconds);
-            is_slow_peer = blocks_received <= CountSeconds;
+            return peer->has_piece(piece);
+        };
+
+        // Leave the most urgent blocks to peers that can deliver them sooner.
+        auto n_skip = size_t{};
+        if (torrent->is_sequential_download() && !is_slow)
+        {
+            if (auto const piece = controller->next_piece(peer_has_piece); piece)
+            {
+                n_skip = count_blocks_from_quicker_peers(*torrent->swarm, *peer, *piece);
+            }
         }
 
-        return controller->next(numwant, [peer](tr_piece_index_t p) { return peer->has_piece(p); }, is_slow_peer);
+        return controller->next(numwant, peer_has_piece, is_slow, n_skip);
     }
 
     return {};

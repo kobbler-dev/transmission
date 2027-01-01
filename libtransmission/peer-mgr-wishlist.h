@@ -13,6 +13,7 @@
 #include <compare>
 #include <cstddef> // size_t
 #include <functional>
+#include <optional>
 #include <memory>
 #include <vector>
 
@@ -193,11 +194,17 @@ public:
         recalculate_salt();
     }
 
-    // the next blocks that we should request from a peer
+    // the next piece that we should request blocks of from a peer
+    [[nodiscard]] std::optional<tr_piece_index_t> next_piece(std::function<bool(tr_piece_index_t)> const& peer_has_piece) const;
+
+    // The next blocks that we should request from a peer.
+    // `n_skip` leaves that many of the most urgent blocks to other peers,
+    // as long as enough blocks remain.
     [[nodiscard]] std::vector<tr_block_span_t> next(
         size_t n_wanted_blocks,
         std::function<bool(tr_piece_index_t)> const& peer_has_piece,
-        bool is_slow_peer = false);
+        bool is_slow_peer = false,
+        size_t n_skip = 0U);
 
 private:
     constexpr void dec_replication() noexcept

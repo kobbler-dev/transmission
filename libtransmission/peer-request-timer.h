@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,6 +30,11 @@ namespace tr
 // Sequential downloads use short limits so that a seek takes effect quickly.
 // Both limits grow with the peer's response time, so that a peer which is
 // merely slow to answer is neither cancelled nor left idle.
+//
+// Their queue is sized from how long each answer took. A peer that could send
+// more answers in its response time, so it is asked for more. Once requests
+// wait behind each other, the wait shows how many the peer can keep up with.
+// The queue is cut short now and then to tell waiting from response time.
 class PeerRequestTimer
 {
 public:
@@ -42,43 +48,25 @@ public:
     static auto constexpr SequentialQueueDuration = Duration{ 1000 };
 
     static auto constexpr MinQueueSize = size_t{ 32U };
-    static auto constexpr SequentialMinQueueSize = size_t{ 4U };
-
-    static auto constexpr MeasureInterval = Duration{ 10000 };
+    // Any faster, and the queue could grow past what the peer can send before
+    // the requests are overdue.
+    static auto constexpr SequentialQueueGrowth = size_t{ 3U };
 
     // How many blocks to keep requested from a peer that sends at this rate.
-    [[nodiscard]] size_t queue_size(uint64_t bytes_per_second, bool const is_sequential, Clock::time_point const now)
+    [[nodiscard]] size_t queue_size(uint64_t const bytes_per_second, bool const is_sequential) const noexcept
     {
-        if (!is_sequential)
-        {
-            return std::max(blocks_in(QueueDuration, bytes_per_second), MinQueueSize);
-        }
+        return is_sequential ? sequential_queue_size_ : std::max(blocks_in(QueueDuration, bytes_per_second), MinQueueSize);
+    }
 
-        // Risk only one block on a peer that has yet to send any.
-        if (!response_time_)
-        {
-            return 1U;
-        }
-
-        // Response time can only be told apart from queueing time when the queue is short.
-        if (now >= measure_at_)
-        {
-            return SequentialMinQueueSize;
-        }
-
-        // The short queue also lowers the rate, so go by the earlier one until that has passed.
-        if (now < rate_dip_ends_at_)
-        {
-            bytes_per_second = std::max(bytes_per_second, bytes_per_second_);
-        }
-        bytes_per_second_ = bytes_per_second;
-
-        return std::max(blocks_in(SequentialQueueDuration + *response_time_, bytes_per_second), SequentialMinQueueSize);
+    // How long the latest answer took, including its wait behind earlier requests.
+    [[nodiscard]] std::optional<Duration> delivery_time() const noexcept
+    {
+        return delivery_time_;
     }
 
     void on_sent(tr_block_index_t const block, Clock::time_point const now, bool const is_sequential)
     {
-        auto const queue_is_short = std::size(requests_) < SequentialMinQueueSize;
+        auto const queue_size = std::size(requests_) + 1U;
         requests_.insert_or_assign(
             block,
             Request{
@@ -86,7 +74,7 @@ public:
                 .timeout = is_sequential ? sequential_timeout() : Timeout,
                 .max_wait = is_sequential ? sequential_max_wait() : Timeout,
                 .is_sequential = is_sequential,
-                .queue_is_short = queue_is_short,
+                .queue_size = queue_size,
             });
     }
 
@@ -107,12 +95,8 @@ public:
             return;
         }
 
-        auto const sent_at = request.mapped().sent_at;
-        last_answer_ = { .sent_at = sent_at, .received_at = now };
-        if (request.mapped().queue_is_short)
-        {
-            set_response_time(std::chrono::duration_cast<Duration>(now - sent_at), now);
-        }
+        last_answer_ = { .sent_at = request.mapped().sent_at, .received_at = now };
+        on_answered(request.mapped(), now);
     }
 
     // The peer won't be answering this request.
@@ -121,10 +105,19 @@ public:
         requests_.erase(block);
     }
 
+    // The peer dropped all requests.
     void clear()
     {
         requests_.clear();
         timed_out_.clear();
+    }
+
+    // Starts over with one block, for when the earlier size may no longer suit the peer.
+    void forget_queue()
+    {
+        n_measured_ = 0U;
+        best_queue_size_ = 0U;
+        sequential_queue_size_ = 1U;
     }
 
     // Stops timing the overdue requests and returns their blocks.
@@ -151,7 +144,7 @@ public:
         if (back_off)
         {
             backoff_ = std::min(backoff_ * 2, MaxBackoff);
-            measure_at_ = now;
+            forget_queue();
         }
 
         std::ranges::sort(overdue);
@@ -165,7 +158,7 @@ private:
         Duration timeout;
         Duration max_wait;
         bool is_sequential;
-        bool queue_is_short;
+        size_t queue_size; // including this request
     };
 
     struct Answer
@@ -181,13 +174,13 @@ private:
 
     [[nodiscard]] Duration sequential_timeout() const noexcept
     {
-        auto const timeout = SequentialTimeout + 2 * response_time_.value_or(Duration::zero());
+        auto const timeout = SequentialTimeout + 2 * response_time_;
         return std::min(timeout * backoff_, Timeout);
     }
 
     [[nodiscard]] Duration sequential_max_wait() const noexcept
     {
-        auto const queue_duration = SequentialQueueDuration + response_time_.value_or(Duration::zero());
+        auto const queue_duration = SequentialQueueDuration + response_time_;
         return std::min(sequential_timeout() + queue_duration, Timeout);
     }
 
@@ -200,22 +193,107 @@ private:
         return std::min(waiting_since + request.timeout, request.sent_at + request.max_wait);
     }
 
-    void set_response_time(Duration const elapsed, Clock::time_point const now)
+    [[nodiscard]] static constexpr Duration to_duration(Clock::duration const duration) noexcept
     {
-        if (now >= measure_at_)
+        return std::chrono::duration_cast<Duration>(duration);
+    }
+
+    void on_answered(Request const& request, Clock::time_point const now)
+    {
+        auto const elapsed = to_duration(now - request.sent_at);
+        delivery_time_ = elapsed;
+        backoff_ = 1;
+
+        if (is_measuring())
         {
-            rate_dip_ends_at_ = now + RateWindow + elapsed;
+            if (request.queue_size <= MeasureQueueSize)
+            {
+                on_measured(elapsed, now);
+            }
+            return;
         }
 
-        response_time_ = elapsed;
-        measure_at_ = now + std::max(MeasureInterval, 10 * elapsed);
-        backoff_ = 1;
+        // Requests that were sent while the queue was being measured or filling up
+        // had a shorter wait than the queue now has.
+        if (request.sent_at < measured_at_ || request.queue_size < std::size(requests_))
+        {
+            return;
+        }
+
+        // The first answers can be unusually slow.
+        response_time_ = std::min(response_time_, elapsed);
+
+        // If the request hardly had to wait, there's no telling yet how many the peer can keep up with.
+        auto const largest = request.queue_size * SequentialQueueGrowth;
+        if (elapsed < response_time_ + SequentialQueueDuration / 10)
+        {
+            sequential_queue_size_ = largest;
+            return;
+        }
+
+        auto const target = response_time_ + SequentialQueueDuration;
+        sequential_queue_size_ = std::min(largest, scale(request.queue_size, target, elapsed));
+        if (sequential_queue_size_ >= best_queue_size_)
+        {
+            best_queue_size_ = sequential_queue_size_;
+            best_queue_target_ = target;
+        }
+
+        // A queue that keeps shrinking means that the peer either sends less or takes longer to answer.
+        auto const interval = std::max(MinMeasureInterval, 10 * response_time_);
+        auto const has_shrunk = sequential_queue_size_ < best_queue_size_ * 3U / 4U;
+        auto const is_short = sequential_queue_size_ <= MeasureQueueSize * SequentialQueueGrowth;
+        if (now >= measured_at_ + (has_shrunk ? interval : 6 * interval) && (has_shrunk || !is_short))
+        {
+            size_before_measuring_ = sequential_queue_size_;
+            n_measured_ = 0U;
+            sequential_queue_size_ = MeasureQueueSize;
+        }
+    }
+
+    [[nodiscard]] static size_t scale(size_t const queue_size, Duration const target, Duration const elapsed)
+    {
+        auto const n_blocks = static_cast<double>(queue_size) * target.count() / elapsed.count();
+        return std::max(static_cast<size_t>(std::lround(n_blocks)), size_t{ 1U });
+    }
+
+    // Response time can only be told apart from waiting time while the queue is short.
+    [[nodiscard]] bool is_measuring() const noexcept
+    {
+        return n_measured_ < MeasureQueueSize;
+    }
+
+    [[nodiscard]] size_t queue_size_after_measuring() const
+    {
+        auto const target = response_time_ + SequentialQueueDuration;
+        if (best_queue_size_ == 0U)
+        {
+            return std::min(
+                MeasureQueueSize * SequentialQueueGrowth,
+                scale(MeasureQueueSize, target, std::max(response_time_, Duration{ 1 })));
+        }
+
+        // If the peer takes longer to answer, then that is why the queue shrank.
+        // Otherwise the peer sends less than it did.
+        auto const is_slower_to_answer = target > best_queue_target_ + SequentialQueueDuration / 2;
+        return is_slower_to_answer ? scale(best_queue_size_, target, best_queue_target_) : size_before_measuring_;
+    }
+
+    void on_measured(Duration const elapsed, Clock::time_point const now)
+    {
+        response_time_ = n_measured_ == 0U ? elapsed : std::max(response_time_, elapsed);
+        sequential_queue_size_ = MeasureQueueSize;
+        if (++n_measured_ == MeasureQueueSize)
+        {
+            measured_at_ = now;
+            sequential_queue_size_ = queue_size_after_measuring();
+            best_queue_size_ = 0U;
+        }
     }
 
     static auto constexpr MaxBackoff = 16;
-
-    // how far back tr_bandwidth looks to work out a rate
-    static auto constexpr RateWindow = Duration{ 2000 };
+    static auto constexpr MeasureQueueSize = size_t{ 3U };
+    static auto constexpr MinMeasureInterval = Duration{ 10000 };
 
     std::unordered_map<tr_block_index_t, Request> requests_;
 
@@ -223,12 +301,17 @@ private:
     std::unordered_map<tr_block_index_t, Clock::time_point> timed_out_;
 
     std::optional<Answer> last_answer_;
-    std::optional<Duration> response_time_;
-    Clock::time_point measure_at_;
-    int backoff_ = 1; // doubles with each timeout until the peer answers in time
+    std::optional<Duration> delivery_time_;
+    Duration response_time_ = Duration::zero();
+    size_t sequential_queue_size_ = 1U;
 
-    uint64_t bytes_per_second_ = 0U;
-    Clock::time_point rate_dip_ends_at_;
+    size_t n_measured_ = 0U;
+    Clock::time_point measured_at_;
+    size_t size_before_measuring_ = 0U;
+    size_t best_queue_size_ = 0U; // since the last measurement
+    Duration best_queue_target_ = SequentialQueueDuration;
+
+    int backoff_ = 1; // doubles with each timeout until the peer answers in time
 };
 
 } // namespace tr
