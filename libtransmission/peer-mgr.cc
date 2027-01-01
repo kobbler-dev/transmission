@@ -639,10 +639,23 @@ public:
 
     void update_interest(tr_peerMsgs* const peer)
     {
-        if (client_needs_pieces())
+        if (!client_needs_pieces())
         {
-            peer->set_interested(needed_pieces().intersects(peer->has()));
+            return;
         }
+
+        if (!tor->has_metainfo())
+        {
+            peer->set_interested(peer->has().has_all());
+            return;
+        }
+
+        // For one peer, stopping at the first match beats collecting every needed piece.
+        auto const is_interesting = [this, peer](tr_piece_index_t const piece)
+        {
+            return peer->has_piece(piece) && client_needs_piece(piece);
+        };
+        peer->set_interested(std::ranges::any_of(std::views::iota(tr_piece_index_t{}, tor->piece_count()), is_interesting));
     }
 
     void on_peer_gained_piece(tr_peerMsgs* const peer, tr_piece_index_t const piece)
