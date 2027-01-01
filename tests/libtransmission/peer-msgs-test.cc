@@ -159,6 +159,22 @@ TEST_F(PeerMsgsTest, sequentialDownloadGivesPeerMoreTimeAfterTimeout)
     EXPECT_FALSE(waitFor([this]() { return std::size(received(Cancel)) > 1U; }, MoreThanSequentialTimeout));
 }
 
+TEST_F(PeerMsgsTest, sequentialDownloadRequestsMoreAfterQuickAnswer)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+    sendMessage(HaveAll);
+    sendMessage(Unchoke);
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 1U; }, LessThanRechokePeriod));
+
+    // a block message starts with the piece and offset, as a request does
+    auto const piece_and_offset = received(Request).front().substr(0, sizeof(uint32_t) * 2U);
+    sendMessage(Piece, piece_and_offset + std::string(tr_block_info::BlockSize, '\0'));
+
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 4U; }, 1s));
+}
+
 TEST_F(PeerMsgsTest, sequentialDownloadGivesSlowToAnswerPeerMoreTime)
 {
     auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
