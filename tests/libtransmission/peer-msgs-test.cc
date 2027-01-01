@@ -212,6 +212,21 @@ TEST_F(PeerMsgsTest, staysUninterestedInPiecesItDoesNotWant)
     EXPECT_EQ(1U, std::size(tr_peerMgrPeerStats(tor)));
 }
 
+TEST_F(PeerMsgsTest, showsInterestOncePeersPiecesBecomeWanted)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    auto const first_file = tr_file_index_t{ 0U };
+    tr_torrentSetFileDLs(tor, &first_file, 1U, false);
+    ASSERT_NO_FATAL_FAILURE(connectPeer(tor));
+
+    sendBitfield(bitfieldOf(tor, 1U));
+    ASSERT_TRUE(waitFor([tor]() { return peerHasPieces(tor); }, Promptly));
+    EXPECT_FALSE(isInterested(tor));
+
+    tr_torrentSetFileDLs(tor, &first_file, 1U, true);
+    EXPECT_TRUE(waitFor([tor]() { return isInterested(tor); }, 10s + Promptly)); // the next rechoke
+}
+
 TEST_F(PeerMsgsTest, staysUninterestedInPiecesItAlreadyHas)
 {
     // every piece but the first is complete
