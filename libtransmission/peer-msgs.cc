@@ -784,7 +784,7 @@ private:
 
     std::vector<PendingRequest> request_timeouts_;
 
-    // has the peer answered every request sent with no others pending within `MaxResponsiveMsec`?
+    // false once a request sent with no others pending took longer than `MaxResponsiveMsec`
     bool is_responsive_ = true;
 
     // how many blocks to keep requested from a responsive peer in sequential mode
@@ -1617,6 +1617,7 @@ ReadResult tr_peerMsgsImpl::process_peer_message(uint8_t id, MessageReader& payl
     case BtPeerMsgs::Unchoke:
         logtrace(this, "got Unchoke");
         set_client_choked(false);
+        sequential_reqs_ = 1U;
         update_active(tr_direction::PeerToClient);
         update_desired_request_count();
         maybe_send_block_requests();
@@ -2354,7 +2355,7 @@ void tr_peerMsgsImpl::update_sequential_reqs(tr_block_index_t const block)
         std::rend(request_timeouts_),
         [block](auto const& req) { return req.block == block; });
 
-    // if more requests are pending than when this one was sent, wait for the answers to those
+    // ignore answers to requests sent before the queue grew, they say nothing about the longer queue
     if (it == std::rend(request_timeouts_) || it->n_pending <= active_req_count(tr_direction::ClientToPeer))
     {
         return;
@@ -2363,11 +2364,12 @@ void tr_peerMsgsImpl::update_sequential_reqs(tr_block_index_t const block)
     auto const elapsed_msec = std::max(tr_time_msec() - it->sent_at_msec, uint64_t{ 1U });
     is_responsive_ = is_responsive_ && (it->n_pending > 1U || elapsed_msec <= MaxResponsiveMsec);
 
-    // The peer sent `n_pending` blocks in `elapsed_msec`, so how many could it send in 1s?
-    // Grow in steps, because one quick answer says little about its speed.
+    // The peer sent `n_pending` blocks in `elapsed_msec`. Request as many as it could send in
+    // `MaxResponsiveMsec`. If it kept up, try one more, but grow in steps as one quick answer
+    // says little. If not, shrink until we can time a request on its own.
     size_t const n_blocks = it->n_pending * MaxResponsiveMsec / elapsed_msec;
-    sequential_reqs_ = std::min(n_blocks + 1U, it->n_pending * 3U);
-    update_desired_request_count();
+    sequential_reqs_ = elapsed_msec <= MaxResponsiveMsec ? std::min(n_blocks + 1U, it->n_pending * 3U) :
+                                                           std::max(n_blocks, size_t{ 1U });
 }
 
 size_t tr_peerMsgsImpl::max_available_reqs() const
