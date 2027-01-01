@@ -427,7 +427,7 @@ public:
             size_t const n_wanted_blocks,
             std::function<bool(tr_piece_index_t)> const& peer_has_piece,
             bool is_slow_peer = false,
-            size_t n_skip = 0U)
+            size_t const n_skip = 0U)
         {
             return wishlist_.next(n_wanted_blocks, peer_has_piece, is_slow_peer, n_skip);
         }
@@ -1260,23 +1260,23 @@ namespace get_next_requests_helpers
 // deliver on top of those we've already requested from them?
 [[nodiscard]] size_t count_blocks_due_sooner(tr_swarm const& swarm, tr_peer const& peer)
 {
-    auto const blocks_per_second = [now = tr_time_msec()](tr_peer const& p)
+    auto const bytes_per_second = [now = tr_time_msec()](tr_peer const& p)
     {
-        return static_cast<double>(p.get_piece_speed(now, tr_direction::PeerToClient).base_quantity()) /
-            tr_block_info::BlockSize;
+        return p.get_piece_speed(now, tr_direction::PeerToClient).base_quantity();
     };
 
-    auto const wait_secs = peer.active_req_count(tr_direction::ClientToPeer) / std::max(blocks_per_second(peer), 1.0);
-    auto n_blocks = 0.0;
+    auto const peer_speed = std::max(bytes_per_second(peer), uint64_t{ tr_block_info::BlockSize });
+    auto const peer_requests = peer.active_req_count(tr_direction::ClientToPeer);
+    auto n_blocks = size_t{};
     for (auto const& other : swarm.peers)
     {
         if (other->is_seed() && !is_slow_peer(*other))
         {
-            auto const n_requested = other->active_req_count(tr_direction::ClientToPeer);
-            n_blocks += std::max(blocks_per_second(*other) * wait_secs - n_requested, 0.0);
+            size_t const n_deliverable = peer_requests * bytes_per_second(*other) / peer_speed;
+            n_blocks += n_deliverable - std::min(n_deliverable, other->active_req_count(tr_direction::ClientToPeer));
         }
     }
-    return static_cast<size_t>(n_blocks);
+    return n_blocks;
 }
 } // namespace get_next_requests_helpers
 } // namespace

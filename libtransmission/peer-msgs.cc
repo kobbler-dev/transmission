@@ -779,7 +779,7 @@ private:
     // when we last sent a request with no others pending, or 0 once the peer answers
     uint64_t first_request_at_ = 0U;
 
-    // did the peer answer that request within `MaxResponsiveMsec`?
+    // has the peer answered every such request within `MaxResponsiveMsec`?
     bool is_responsive_ = true;
 
     tr_incoming incoming_ = {};
@@ -1949,7 +1949,7 @@ tr_error_code_t tr_peerMsgsImpl::client_got_block(std::span<uint8_t const> block
     active_requests.unset(block);
     if (first_request_at_ != 0U)
     {
-        is_responsive_ = tr_time_msec() - first_request_at_ <= MaxResponsiveMsec;
+        is_responsive_ = is_responsive_ && tr_time_msec() - first_request_at_ <= MaxResponsiveMsec;
         first_request_at_ = 0U;
     }
 
@@ -2370,7 +2370,7 @@ size_t tr_peerMsgsImpl::max_available_reqs() const
     // use this desired rate to figure out how
     // many requests we should send to this peer
     auto const is_sequential = tor_.is_sequential_download();
-    // In sequential mode, peers should target a 1s
+    // In sequential mode, responsive peers should target a 1s
     // window of blocks requests to avoid low timeout value
     size_t const floor = is_sequential ? size_t{ 1 } : size_t{ 32 };
     size_t const seconds = is_sequential && is_responsive_ ? RequestBufSecsSequential : RequestBufSecs;
