@@ -73,7 +73,8 @@ Wishlist::Candidate::Candidate(tr_piece_index_t piece_in, tr_piece_index_t salt_
 std::vector<tr_block_span_t> Wishlist::next(
     size_t const n_wanted_blocks,
     std::function<bool(tr_piece_index_t)> const& peer_has_piece,
-    bool is_slow_peer)
+    bool is_slow_peer,
+    size_t n_skip)
 {
     if (n_wanted_blocks == 0U)
     {
@@ -106,8 +107,10 @@ std::vector<tr_block_span_t> Wishlist::next(
         }
 
         // walk the blocks in this piece that we don't have or not requested
-        auto const n_to_add = std::min(std::size(candidate.unrequested), n_wanted_blocks - n_added);
-        std::copy_n(std::rbegin(candidate.unrequested), n_to_add, std::back_inserter(blocks));
+        auto const n_skipped = std::min(std::size(candidate.unrequested), n_skip);
+        n_skip -= n_skipped;
+        auto const n_to_add = std::min(std::size(candidate.unrequested) - n_skipped, n_wanted_blocks - n_added);
+        std::copy_n(std::next(std::rbegin(candidate.unrequested), n_skipped), n_to_add, std::back_inserter(blocks));
     }
 
     // Ensure the list of blocks are sorted

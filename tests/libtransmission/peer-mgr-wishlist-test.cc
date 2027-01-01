@@ -330,6 +330,40 @@ TEST_F(PeerMgrWishlistTest, sequentialDownloadSlowPeer)
     }
 }
 
+TEST_F(PeerMgrWishlistTest, sequentialDownloadSkipsUrgentBlocks)
+{
+    auto mediator = MockMediator{};
+
+    // setup: three pieces, all missing
+    mediator.block_span_[0] = { .begin = 0, .end = 100 };
+    mediator.block_span_[1] = { .begin = 100, .end = 200 };
+    mediator.block_span_[2] = { .begin = 200, .end = 250 };
+
+    // peer has all pieces
+    mediator.piece_replication_[0] = 1;
+    mediator.piece_replication_[1] = 1;
+    mediator.piece_replication_[2] = 1;
+
+    // and we want all three pieces
+    mediator.client_wants_piece_.insert(0);
+    mediator.client_wants_piece_.insert(1);
+    mediator.client_wants_piece_.insert(2);
+
+    // we enabled sequential download
+    mediator.is_sequential_download_ = true;
+
+    // the order is piece 0, piece 2, piece 1, so skipping 160 blocks skips
+    // all of the first two and 10 of piece 1
+    auto const spans = Wishlist{ mediator }.next(20, PeerHasAllPieces, false, 160);
+    auto requested = tr_bitfield{ 250 };
+    for (auto const& [begin, end] : spans)
+    {
+        requested.set_span(begin, end);
+    }
+    EXPECT_EQ(20U, requested.count());
+    EXPECT_EQ(20U, requested.count(110, 130));
+}
+
 TEST_F(PeerMgrWishlistTest, sequentialDownloadFromPiece)
 {
     auto const get_spans = [](size_t n_wanted)

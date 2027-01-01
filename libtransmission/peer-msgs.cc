@@ -189,8 +189,6 @@ auto constexpr PeerReqQDefault = 500U;
 // batch them together to send enough requests to
 // meet our bandwidth goals for the next N seconds
 auto constexpr RequestBufSecs = time_t{ 10 };
-// in sequential mode, target a 1s window to match lower request timeout
-auto constexpr RequestBufSecsSequential = time_t{ 1 };
 
 // ---
 
@@ -487,7 +485,11 @@ public:
         TR_ASSERT(tor_.client_can_download());
         TR_ASSERT(client_is_interested());
         TR_ASSERT(!client_is_choked());
-        auto const timeout = tr_time() + (tor_.is_sequential_download() ? RequestTimeoutSecsSequential : RequestTimeoutSecs);
+        auto const is_urgent = tor_.is_sequential_download() && is_responsive_;
+        auto const timeout = tr_time() + (is_urgent ? RequestTimeoutSecsSequential : RequestTimeoutSecs);
+        auto const now_msec = tr_time_msec();
+        auto n_pending = active_req_count(tr_direction::ClientToPeer);
+
         for (auto const *span = block_spans, *span_end = span + n_spans; span != span_end; ++span)
         {
             auto const [block_begin, block_end] = *span;
@@ -509,7 +511,7 @@ public:
                     offset += req_len;
                 }
 
-                request_timeouts_.emplace_back(block, timeout);
+                request_timeouts_.push_back({ block, timeout, now_msec, ++n_pending });
             }
 
             active_requests.set_span(block_begin, block_end);
@@ -613,6 +615,8 @@ private:
     {
         desired_request_count_ = max_available_reqs();
     }
+
+    void update_sequential_reqs(tr_block_index_t block);
 
     void maybe_send_block_requests();
 
@@ -768,7 +772,23 @@ private:
 
     time_t choke_changed_at_ = 0;
 
-    std::vector<std::pair<tr_block_index_t, time_t>> request_timeouts_;
+    struct PendingRequest
+    {
+        tr_block_index_t block;
+        time_t timeout;
+        uint64_t sent_at_msec;
+        size_t n_pending; // requests pending when this was sent, including this one
+
+        auto operator<=>(PendingRequest const&) const = default;
+    };
+
+    std::vector<PendingRequest> request_timeouts_;
+
+    // false once a request sent with no others pending took longer than `MaxResponsiveMsec`
+    bool is_responsive_ = true;
+
+    // how many blocks to keep requested from a responsive peer in sequential mode
+    size_t sequential_reqs_ = 1U;
 
     tr_incoming incoming_ = {};
 
@@ -789,6 +809,10 @@ private:
     // how many seconds we expect the next piece block to arrive
     static auto constexpr RequestTimeoutSecs = time_t{ 25 };
     static auto constexpr RequestTimeoutSecsSequential = time_t{ 3 };
+
+    // Peers that take longer than this to answer get the normal timeout and window, even in
+    // sequential mode. A 1s window would run dry while we wait for them.
+    static auto constexpr MaxResponsiveMsec = uint64_t{ 1000 };
 };
 
 // ---
@@ -1593,6 +1617,7 @@ ReadResult tr_peerMsgsImpl::process_peer_message(uint8_t id, MessageReader& payl
     case BtPeerMsgs::Unchoke:
         logtrace(this, "got Unchoke");
         set_client_choked(false);
+        sequential_reqs_ = 1U;
         update_active(tr_direction::PeerToClient);
         update_desired_request_count();
         maybe_send_block_requests();
@@ -1931,6 +1956,11 @@ tr_error_code_t tr_peerMsgsImpl::client_got_block(std::span<uint8_t const> block
     }
 
     active_requests.unset(block);
+    if (tor_.is_sequential_download())
+    {
+        update_sequential_reqs(block);
+    }
+
     publish(tr_peer_event::GotBlock(tor_.block_info(), block));
 
     return 0;
@@ -2115,9 +2145,9 @@ void tr_peerMsgsImpl::check_request_timeout(time_t const now)
 
     for (auto it = std::begin(request_timeouts_); it != std::end(request_timeouts_);)
     {
-        auto const [block, timeout] = *it;
+        auto const [block, timeout, sent_at_msec, n_pending] = *it;
 
-        if (auto const next = std::next(it); next != std::end(request_timeouts_) && block == next->first)
+        if (auto const next = std::next(it); next != std::end(request_timeouts_) && block == next->block)
         {
             // A new request superseded this request, discard
             it = request_timeouts_.erase(it);
@@ -2136,6 +2166,8 @@ void tr_peerMsgsImpl::check_request_timeout(time_t const now)
             logdbg(this, fmt::format("check_request_timeout cancelling block {}", block));
             // request timed out, discard
             cancel_block_request(block);
+            is_responsive_ = is_responsive_ && n_pending > 1U;
+            sequential_reqs_ = 1U;
             it = request_timeouts_.erase(it);
             continue;
         }
@@ -2316,6 +2348,30 @@ bool tr_peerMsgsImpl::is_valid_request(peer_request const& req) const
     return true;
 }
 
+void tr_peerMsgsImpl::update_sequential_reqs(tr_block_index_t const block)
+{
+    auto const it = std::find_if(
+        std::rbegin(request_timeouts_),
+        std::rend(request_timeouts_),
+        [block](auto const& req) { return req.block == block; });
+
+    // ignore answers to requests sent before the queue grew, they say nothing about the longer queue
+    if (it == std::rend(request_timeouts_) || it->n_pending <= active_req_count(tr_direction::ClientToPeer))
+    {
+        return;
+    }
+
+    auto const elapsed_msec = std::max(tr_time_msec() - it->sent_at_msec, uint64_t{ 1U });
+    is_responsive_ = is_responsive_ && (it->n_pending > 1U || elapsed_msec <= MaxResponsiveMsec);
+
+    // The peer sent `n_pending` blocks in `elapsed_msec`. Request as many as it could send in
+    // `MaxResponsiveMsec`. If it kept up, try one more, but grow in steps as one quick answer
+    // says little. If not, shrink until we can time a request on its own.
+    size_t const n_blocks = it->n_pending * MaxResponsiveMsec / elapsed_msec;
+    sequential_reqs_ = elapsed_msec <= MaxResponsiveMsec ? std::min(n_blocks + 1U, it->n_pending * 3U) :
+                                                           std::max(n_blocks, size_t{ 1U });
+}
+
 size_t tr_peerMsgsImpl::max_available_reqs() const
 {
     if (tor_.is_done() || !tor_.has_metainfo() || !tor_.client_can_download() || client_is_choked() || !client_is_interested())
@@ -2344,12 +2400,14 @@ size_t tr_peerMsgsImpl::max_available_reqs() const
     // use this desired rate to figure out how
     // many requests we should send to this peer
     auto const is_sequential = tor_.is_sequential_download();
-    // In sequential mode, peers should target a 1s
-    // window of blocks requests to avoid low timeout value
     size_t const floor = is_sequential ? size_t{ 1 } : size_t{ 32 };
-    size_t const seconds = is_sequential ? RequestBufSecsSequential : RequestBufSecs;
-    size_t const estimated_blocks_in_period = (rate.base_quantity() * seconds) / tr_block_info::BlockSize;
+    size_t const estimated_blocks_in_period = (rate.base_quantity() * RequestBufSecs) / tr_block_info::BlockSize;
     auto const ceil = peer_reqq_.value_or(PeerReqQDefault);
+
+    if (is_sequential && is_responsive_)
+    {
+        return std::min(ceil, sequential_reqs_);
+    }
 
     // - Don't use std::clamp as `ceil` can be smaller than `floor`
     // - Peer-supplied ReqQ should take the highest priority

@@ -18,6 +18,7 @@
 
 #include <libtransmission/transmission.h>
 
+#include <libtransmission/block-info.h>
 #include <libtransmission/net.h>
 #include <libtransmission/peer-socket-tcp.h>
 #include <libtransmission/session.h>
@@ -33,11 +34,18 @@ namespace tr::test
 class PeerMsgsTest : public SessionTest
 {
 protected:
+    static auto constexpr Choke = uint8_t{ 0 };
+    static auto constexpr Unchoke = uint8_t{ 1 };
     static auto constexpr Interested = uint8_t{ 2 };
     static auto constexpr Bitfield = uint8_t{ 5 };
+    static auto constexpr Request = uint8_t{ 6 };
+    static auto constexpr Piece = uint8_t{ 7 };
+    static auto constexpr Cancel = uint8_t{ 8 };
     static auto constexpr HaveAll = uint8_t{ 14 };
+    static auto constexpr Reject = uint8_t{ 16 };
 
     static auto constexpr LessThanRechokePeriod = 3s;
+    static auto constexpr MoreThanSequentialTimeout = 5s;
 
     void TearDown() override
     {
@@ -80,6 +88,15 @@ protected:
         send(payload);
     }
 
+    // Answers a request with a block of zeroes.
+    void sendBlock(std::string_view const request) const
+    {
+        // a block message starts with the piece and offset, as a request does
+        auto payload = std::string{ request.substr(0, sizeof(uint32_t) * 2U) };
+        payload.append(tr_block_info::BlockSize, '\0');
+        sendMessage(Piece, payload);
+    }
+
     // The payloads of all messages of this type that the peer has been sent.
     [[nodiscard]] std::vector<std::string> received(uint8_t const id)
     {
@@ -104,9 +121,16 @@ protected:
     }
 
 private:
-    void send(std::string_view const bytes) const
+    void send(std::string_view bytes) const
     {
-        EXPECT_EQ(std::size(bytes), ::send(peer_, std::data(bytes), std::size(bytes), 0));
+        // the socket's buffer may be smaller than a block
+        auto const send_some = [this, &bytes]()
+        {
+            auto const n = ::send(peer_, std::data(bytes), std::size(bytes), 0);
+            bytes.remove_prefix(n > 0 ? static_cast<size_t>(n) : 0U);
+            return std::empty(bytes);
+        };
+        EXPECT_TRUE(waitFor(send_some, 5s));
     }
 
     tr_socket_t peer_ = TR_BAD_SOCKET;
@@ -130,6 +154,86 @@ TEST_F(PeerMsgsTest, showsInterestPromptlyAfterBitfield)
     bitfield.front() = '\x80';
     sendMessage(Bitfield, bitfield);
     EXPECT_TRUE(waitFor([this]() { return std::size(received(Interested)) == 1U; }, LessThanRechokePeriod));
+}
+
+TEST_F(PeerMsgsTest, sequentialDownloadGivesPeerMoreTimeAfterTimeout)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+    sendMessage(HaveAll);
+    sendMessage(Unchoke);
+
+    EXPECT_TRUE(
+        waitFor([this]() { return std::size(received(Cancel)) == 1U; }, LessThanRechokePeriod + MoreThanSequentialTimeout));
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 2U; }, 1s));
+    EXPECT_FALSE(waitFor([this]() { return std::size(received(Cancel)) > 1U; }, MoreThanSequentialTimeout));
+}
+
+TEST_F(PeerMsgsTest, sequentialDownloadRequestsMoreAfterQuickAnswer)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+    sendMessage(HaveAll);
+    sendMessage(Unchoke);
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 1U; }, LessThanRechokePeriod));
+
+    sendBlock(received(Request).front());
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 4U; }, 1s));
+
+    // start over after a choke, even if the peer still answers one of our requests
+    auto const requests = received(Request);
+    sendMessage(Choke);
+    sendMessage(Reject, requests[1]);
+    sendMessage(Reject, requests[2]);
+    sendBlock(requests[3]);
+    sendMessage(Unchoke);
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 5U; }, 1s));
+}
+
+TEST_F(PeerMsgsTest, sequentialDownloadGivesPeerMoreTimeWhenItSlowsDown)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+    sendMessage(HaveAll);
+    sendMessage(Unchoke);
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 1U; }, LessThanRechokePeriod));
+    sendBlock(received(Request).front());
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 4U; }, 1s));
+
+    // the queue shrinks until we can time a request on its own
+    auto n_answered = size_t{ 1U };
+    auto answer_at = std::vector<std::chrono::steady_clock::time_point>{};
+    auto const answer_late = [this, &n_answered, &answer_at]()
+    {
+        auto const now = std::chrono::steady_clock::now();
+        auto const requests = received(Request);
+        answer_at.resize(std::size(requests), now + 1500ms);
+        for (; n_answered < std::size(requests) && answer_at[n_answered] <= now; ++n_answered)
+        {
+            sendBlock(requests[n_answered]);
+        }
+        return std::size(requests) > n_answered + 3U;
+    };
+    EXPECT_TRUE(waitFor(answer_late, 6s));
+}
+
+TEST_F(PeerMsgsTest, sequentialDownloadGivesSlowToAnswerPeerMoreTime)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+    sendMessage(HaveAll);
+    sendMessage(Unchoke);
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) == 1U; }, LessThanRechokePeriod));
+
+    std::this_thread::sleep_for(1500ms);
+    sendBlock(received(Request).front());
+
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Request)) > 1U; }, 1s));
+    EXPECT_FALSE(waitFor([this]() { return std::size(received(Cancel)) != 0U; }, MoreThanSequentialTimeout));
 }
 
 } // namespace tr::test

@@ -197,7 +197,8 @@ public:
     [[nodiscard]] std::vector<tr_block_span_t> next(
         size_t n_wanted_blocks,
         std::function<bool(tr_piece_index_t)> const& peer_has_piece,
-        bool is_slow_peer = false);
+        bool is_slow_peer = false,
+        size_t n_skip = 0U);
 
 private:
     constexpr void dec_replication() noexcept
