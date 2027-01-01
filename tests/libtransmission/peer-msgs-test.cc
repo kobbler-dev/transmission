@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <event2/util.h>
 
@@ -79,8 +80,8 @@ protected:
         send(payload);
     }
 
-    // How many messages of this type has the peer been sent?
-    [[nodiscard]] size_t countReceived(uint8_t const id)
+    // The payloads of all messages of this type that the peer has been sent.
+    [[nodiscard]] std::vector<std::string> received(uint8_t const id)
     {
         auto buf = std::array<char, 4096>{};
         for (auto n = recv(peer_, std::data(buf), std::size(buf), 0); n > 0; n = recv(peer_, std::data(buf), std::size(buf), 0))
@@ -89,14 +90,17 @@ protected:
         }
 
         static auto constexpr HandshakeLen = size_t{ 68U };
-        auto count = size_t{};
+        auto payloads = std::vector<std::string>{};
         auto len = uint32_t{};
         for (auto pos = HandshakeLen; pos + sizeof(len) < std::size(received_); pos += sizeof(len) + ntohl(len))
         {
             received_.copy(reinterpret_cast<char*>(&len), sizeof(len), pos);
-            count += len != 0U && static_cast<uint8_t>(received_[pos + sizeof(len)]) == id ? 1U : 0U;
+            if (len != 0U && static_cast<uint8_t>(received_[pos + sizeof(len)]) == id)
+            {
+                payloads.push_back(received_.substr(pos + sizeof(len) + sizeof(id), ntohl(len) - sizeof(id)));
+            }
         }
-        return count;
+        return payloads;
     }
 
 private:
@@ -113,7 +117,7 @@ TEST_F(PeerMsgsTest, showsInterestPromptlyAfterHaveAll)
 {
     connectPeer(zeroTorrentInit(ZeroTorrentState::NoFiles));
     sendMessage(HaveAll);
-    EXPECT_TRUE(waitFor([this]() { return countReceived(Interested) == 1U; }, LessThanRechokePeriod));
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Interested)) == 1U; }, LessThanRechokePeriod));
 }
 
 TEST_F(PeerMsgsTest, showsInterestPromptlyAfterBitfield)
@@ -125,7 +129,7 @@ TEST_F(PeerMsgsTest, showsInterestPromptlyAfterBitfield)
     auto bitfield = std::string((tor->piece_count() + 7U) / 8U, '\0');
     bitfield.front() = '\x80';
     sendMessage(Bitfield, bitfield);
-    EXPECT_TRUE(waitFor([this]() { return countReceived(Interested) == 1U; }, LessThanRechokePeriod));
+    EXPECT_TRUE(waitFor([this]() { return std::size(received(Interested)) == 1U; }, LessThanRechokePeriod));
 }
 
 } // namespace tr::test
