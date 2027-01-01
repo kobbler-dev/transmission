@@ -12,6 +12,7 @@
 #include <ctime>
 #include <deque>
 #include <iterator>
+#include <list>
 #include <memory> // std::unique_ptr
 #include <optional>
 #include <queue>
@@ -20,7 +21,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,6 +28,7 @@
 
 #include <small/vector.hpp>
 
+#include "libtransmission/bep55-holepunch.h"
 #include "libtransmission/bitfield.h"
 #include "libtransmission/block-info.h"
 #include "libtransmission/clients.h"
@@ -155,6 +156,10 @@ enum LtepMessageIds : uint8_t
     // https://www.bittorrent.org/beps/bep_0011.html
     UT_PEX_ID = 1,
 
+    // we support holepunch (bep 55)
+    // https://www.bittorrent.org/beps/bep_0055.html
+    UT_HOLEPUNCH_ID = bep55::LtepExtensionId,
+
     // we support sending metadata files (bep 9)
     // https://www.bittorrent.org/beps/bep_0009.html
     // see also MetadataMsgType below
@@ -223,8 +228,9 @@ struct tr_incoming
 
     struct incoming_piece_data
     {
-        explicit incoming_piece_data(uint32_t block_size)
-            : block_size_{ block_size }
+        incoming_piece_data(tr_block_index_t block_in, uint32_t block_size)
+            : block{ block_in }
+            , block_size_{ block_size }
         {
             buf.resize(block_size);
         }
@@ -249,6 +255,7 @@ struct tr_incoming
             return have_.count() >= block_size_;
         }
 
+        tr_block_index_t const block;
         std::vector<uint8_t> buf;
 
     private:
@@ -256,7 +263,12 @@ struct tr_incoming
         uint32_t const block_size_;
     };
 
-    std::unordered_map<tr_block_index_t, incoming_piece_data> blocks;
+    // Blocks arriving in more than one Piece message, oldest first.
+    // A peer sends a block's parts back to back, so one that still waits
+    // for parts while newer blocks arrive was most likely abandoned.
+    // Starting one more than MaxPartialBlocks drops the oldest.
+    static constexpr auto MaxPartialBlocks = size_t{ 8U };
+    std::list<incoming_piece_data> blocks;
 };
 
 #define myLogMacro(msgs, level, text) \
@@ -535,6 +547,21 @@ public:
         return active;
     }
 
+    [[nodiscard]] bool can_ut_holepunch() const noexcept override
+    {
+        return tor_.allows_holepunch() && ut_holepunch_id_ != 0U;
+    }
+
+    void send_ut_holepunch(bep55::MsgType const msg_type, tr_socket_address const& addr, bep55::ErrorCode const err_code)
+        override
+    {
+        auto payload = tr::StackBuffer<bep55::PayloadFullIPv6>{};
+        if (can_ut_holepunch() && bep55::encode(payload, msg_type, addr, err_code))
+        {
+            protocol_send_message(BtPeerMsgs::Ltep, ut_holepunch_id_, payload);
+        }
+    }
+
 private:
     // ---
 
@@ -635,6 +662,7 @@ private:
     void parse_ltep_handshake(MessageReader& payload);
     void parse_ut_metadata(MessageReader& payload_in);
     void parse_ut_pex(MessageReader& payload);
+    void parse_ut_holepunch(MessageReader& payload);
     void parse_ltep(MessageReader& payload);
 
     [[nodiscard]] constexpr bool can_send_ut_pex() const noexcept
@@ -722,6 +750,7 @@ private:
 
     uint8_t ut_pex_id_ = 0;
     uint8_t ut_metadata_id_ = 0;
+    uint8_t ut_holepunch_id_ = 0;
 
     tr_port dht_port_;
 
@@ -974,6 +1003,10 @@ void tr_peerMsgsImpl::parse_ltep(MessageReader& payload)
     {
         parse_ut_metadata(payload);
     }
+    else if (ltep_msgid == UT_HOLEPUNCH_ID)
+    {
+        parse_ut_holepunch(payload);
+    }
     else
     {
         logtrace(this, fmt::format("skipping unknown ltep message ({:d})", static_cast<int>(ltep_msgid)));
@@ -1014,6 +1047,7 @@ void tr_peerMsgsImpl::parse_ut_pex(MessageReader& payload)
         auto pex = tr_pex::from_compact_ipv4(std::data(*added), std::size(*added), added_f, added_f_len);
         pex.resize(std::min(MaxPexPeerCount, std::size(pex)));
         tr_peerMgrAddPex(&tor_, TR_PEER_FROM_PEX, std::data(pex), std::size(pex));
+        tr_peerMgrRecordPexIntroducers(&tor_, io_->socket_address(), pex);
     }
 
     if (auto const added = map->value_if<std::string_view>(TR_KEY_added6))
@@ -1025,6 +1059,73 @@ void tr_peerMsgsImpl::parse_ut_pex(MessageReader& payload)
         auto pex = tr_pex::from_compact_ipv6(std::data(*added), std::size(*added), added_f, added_f_len);
         pex.resize(std::min(MaxPexPeerCount, std::size(pex)));
         tr_peerMgrAddPex(&tor_, TR_PEER_FROM_PEX, std::data(pex), std::size(pex));
+        tr_peerMgrRecordPexIntroducers(&tor_, io_->socket_address(), pex);
+    }
+}
+
+[[nodiscard]] constexpr std::string_view get_bep55_error_name(uint32_t const c) noexcept
+{
+    switch (c)
+    {
+    case bep55::ErrNoSuchPeer:
+        return "NoSuchPeer";
+    case bep55::ErrNotConnected:
+        return "NotConnected";
+    case bep55::ErrNoSupport:
+        return "NoSupport";
+    case bep55::ErrNoSelf:
+        return "NoSelf";
+    default:
+        return "Unknown";
+    }
+}
+
+void tr_peerMsgsImpl::parse_ut_holepunch(MessageReader& payload)
+{
+    if (!can_ut_holepunch())
+    {
+        return;
+    }
+
+    auto const msg = bep55::decode(payload);
+    if (!msg)
+    {
+        logdbg(this, "got malformed ut_holepunch message");
+        return;
+    }
+
+    switch (msg->msg_type)
+    {
+    case bep55::MsgRendezvous:
+        logdbg(
+            this,
+            fmt::format("got ut_holepunch rendezvous from {} -> {}", io_->display_name(), msg->socket_address.display_name()));
+        tr_peerMgrHandleHolepunchRendezvous(&tor_, *this, msg->socket_address);
+        break;
+
+    case bep55::MsgConnect:
+        logdbg(
+            this,
+            fmt::format("got ut_holepunch connect from {} -> {}", io_->display_name(), msg->socket_address.display_name()));
+        tr_peerMgrConnectHolepunch(&tor_, msg->socket_address);
+        break;
+
+    case bep55::MsgError:
+        // Intentionally dropping MsgError instead of failing the peer to prevent
+        // spoofing attacks. Failed attempts will naturally clean themselves up via
+        // standard connection timeouts. Matches libtorrent behavior.
+        logdbg(
+            this,
+            fmt::format(
+                "got ut_holepunch error {} ({}) from {}",
+                msg->err_code,
+                get_bep55_error_name(msg->err_code),
+                io_->display_name()));
+        break;
+
+    default:
+        logdbg(this, fmt::format("got unknown ut_holepunch message type {:d}", static_cast<int>(msg->msg_type)));
+        break;
     }
 }
 
@@ -1135,6 +1236,9 @@ void tr_peerMsgsImpl::send_ltep_handshake()
     /* decide if we want to advertise pex support */
     bool const allow_pex = tor_.allows_pex();
 
+    /* decide if we want to advertise holepunch support (bep 55) */
+    bool const allow_holepunch = tor_.allows_holepunch();
+
     auto val = tr_variant::Map{ 8U };
     val.try_emplace(TR_KEY_e, session->encryptionMode() != TR_CLEAR_PREFERRED);
 
@@ -1206,9 +1310,9 @@ void tr_peerMsgsImpl::send_ltep_handshake()
     // anything.
     val.try_emplace(TR_KEY_upload_only, tor_.is_done());
 
-    if (allow_metadata_xfer || allow_pex)
+    if (allow_metadata_xfer || allow_pex || allow_holepunch)
     {
-        auto m = tr_variant::Map{ 2U };
+        auto m = tr_variant::Map{ 3U };
 
         if (allow_metadata_xfer)
         {
@@ -1218,6 +1322,11 @@ void tr_peerMsgsImpl::send_ltep_handshake()
         if (allow_pex)
         {
             m.try_emplace(TR_KEY_ut_pex, UT_PEX_ID);
+        }
+
+        if (allow_holepunch)
+        {
+            m.try_emplace(TR_KEY_ut_holepunch, UT_HOLEPUNCH_ID);
         }
 
         val.try_emplace(TR_KEY_m, std::move(m));
@@ -1272,21 +1381,17 @@ void tr_peerMsgsImpl::parse_ltep_handshake(MessageReader& payload)
             }
         }
 
-        if (auto const ut_holepunch = sub->value_if<int64_t>(TR_KEY_ut_holepunch))
+        if (auto const ut_holepunch = sub->value_if<uint8_t>(TR_KEY_ut_holepunch))
         {
+            ut_holepunch_id_ = *ut_holepunch;
             holepunch_supported = *ut_holepunch != 0;
         }
     }
 
-    // Transmission doesn't support this extension yet.
-    // But its presence does indicate µTP support,
-    // which we do care about...
     if (holepunch_supported)
     {
         peer_info->set_utp_supported();
     }
-    // Even though we don't support it, no reason not to
-    // help pass this flag to other peers who do.
     peer_info->set_holepunch_supported(holepunch_supported);
 
     // look for metainfo size (BEP 9)
@@ -1509,7 +1614,13 @@ ReadResult tr_peerMsgsImpl::process_peer_message(uint8_t id, MessageReader& payl
         ui32 = payload.to_uint32();
         logtrace(this, fmt::format("got Have: {:d}", ui32));
 
-        if (tor_.has_metainfo() && ui32 >= tor_.piece_count())
+        // Without the metainfo there is no piece count to check the index against.
+        if (!tor_.has_metainfo())
+        {
+            break;
+        }
+
+        if (ui32 >= tor_.piece_count())
         {
             publish(tr_peer_event::GotError(ERANGE));
             return { ReadState::Err, {} };
@@ -1726,6 +1837,13 @@ ReadResult tr_peerMsgsImpl::read_piece_data(MessageReader& payload)
 
     logtrace(this, fmt::format("got {:d} bytes for req {:d}:{:d}->{:d}", len, piece, offset, len));
 
+    // Not a block of this torrent, which has none until its metainfo arrives.
+    if (loc.byte >= tor_.total_size())
+    {
+        logwarn(this, fmt::format("got a block past the end of the torrent ({:d}:{:d}->{:d})", piece, offset, len));
+        return { ReadState::Err, len };
+    }
+
     if (loc.block_offset + len > block_size)
     {
         logwarn(this, fmt::format("got unaligned block {:d} ({:d}:{:d}->{:d})", block, piece, offset, len));
@@ -1762,7 +1880,18 @@ ReadResult tr_peerMsgsImpl::read_piece_data(MessageReader& payload)
     }
 
     auto& blocks = incoming_.blocks;
-    auto& incoming_block = blocks.try_emplace(block, block_size).first->second;
+    auto iter = std::ranges::find_if(blocks, [block](auto const& item) { return item.block == block; });
+    if (iter == std::end(blocks))
+    {
+        if (std::size(blocks) >= tr_incoming::MaxPartialBlocks)
+        {
+            blocks.pop_front();
+        }
+
+        iter = blocks.emplace(std::end(blocks), block, block_size);
+    }
+
+    auto& incoming_block = *iter;
     payload.to_buf(std::span{ std::data(incoming_block.buf) + loc.block_offset, len });
 
     if (!incoming_block.add_span(loc.block_offset, loc.block_offset + len))
@@ -1776,7 +1905,7 @@ ReadResult tr_peerMsgsImpl::read_piece_data(MessageReader& payload)
     }
 
     auto block_buf = std::move(incoming_block.buf);
-    blocks.erase(block); // note: invalidates `incoming_block` local
+    blocks.erase(iter); // note: invalidates `incoming_block` local
     auto const ok = client_got_block(block_buf, block) == 0;
     return { ok ? ReadState::Now : ReadState::Err, len };
 }
@@ -1811,7 +1940,7 @@ tr_error_code_t tr_peerMsgsImpl::client_got_block(std::span<uint8_t const> block
 
 void tr_peerMsgsImpl::did_write(tr_peerIo* /*io*/, size_t bytes_written, bool was_piece_data, void* vmsgs)
 {
-    auto* const msgs = static_cast<tr_peerMsgsImpl*>(vmsgs);
+    auto const msgs = static_cast<tr_peerMsgsImpl*>(vmsgs)->shared_from_this();
 
     if (was_piece_data)
     {
@@ -1902,7 +2031,9 @@ ReadResult tr_peerMsgsImpl::can_read_impl(tr_peerIo* io)
 
 ReadState tr_peerMsgsImpl::can_read(tr_peerIo* io, void* vmsgs, size_t* piece)
 {
-    auto* const msgs = static_cast<tr_peerMsgsImpl*>(vmsgs);
+    // Some errors (e.g. disk IO error) can immediately remove this peer from the peer mgr,
+    // which will destroy this object if we don't keep it alive
+    auto const msgs = static_cast<tr_peerMsgsImpl*>(vmsgs)->shared_from_this();
 
     auto ret = ReadState::Now;
     *piece = 0U;
@@ -2135,7 +2266,7 @@ bool tr_peerMsgsImpl::is_valid_request(peer_request const& req) const
     {
         err = 2;
     }
-    else if (req.offset + req.length > tor_.piece_size(req.index))
+    else if (uint64_t{ req.offset } + req.length > tor_.piece_size(req.index))
     {
         err = 3;
     }
@@ -2187,7 +2318,7 @@ bool tr_peerMsgsImpl::is_valid_request(peer_request const& req) const
 
 size_t tr_peerMsgsImpl::max_available_reqs() const
 {
-    if (tor_.is_done() || !tor_.has_metainfo() || client_is_choked() || !client_is_interested())
+    if (tor_.is_done() || !tor_.has_metainfo() || !tor_.client_can_download() || client_is_choked() || !client_is_interested())
     {
         return 0;
     }

@@ -72,6 +72,13 @@ public:
         bool client_is_seed,
         bool utp);
 
+    static std::shared_ptr<tr_peerIo> new_outgoing_utp(
+        tr_session* session,
+        tr_bandwidth* parent,
+        tr_socket_address const& socket_address,
+        tr_sha1_digest_t const& info_hash,
+        bool client_is_seed);
+
     static std::shared_ptr<tr_peerIo> new_incoming(
         tr_session* session,
         tr_bandwidth* parent,
@@ -94,7 +101,7 @@ public:
 
     [[nodiscard]] auto is_utp() const noexcept
     {
-        return socket_->is_utp();
+        return socket_ ? socket_->is_utp() : false;
     }
 
     void clear();
@@ -251,19 +258,19 @@ public:
         return is_incoming_;
     }
 
-    [[nodiscard]] auto const& address() const noexcept
+    [[nodiscard]] constexpr auto const& socket_address() const noexcept
     {
-        return socket_->address();
+        return socket_address_;
     }
 
-    [[nodiscard]] auto const& socket_address() const noexcept
+    [[nodiscard]] constexpr auto const& address() const noexcept
     {
-        return socket_->socket_address();
+        return socket_address().address();
     }
 
     [[nodiscard]] auto display_name() const
     {
-        return socket_->display_name();
+        return socket_address().display_name();
     }
 
     ///
@@ -353,6 +360,8 @@ private:
     std::deque<std::pair<size_t /*n_bytes*/, bool /*is_piece_data*/>> outbuf_info_;
 
     std::shared_ptr<tr_peer_socket> socket_;
+
+    tr_socket_address socket_address_;
 
     tr_bandwidth bandwidth_;
 
