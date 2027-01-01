@@ -37,6 +37,9 @@ protected:
     // Less than the 10 seconds between rechokes.
     static auto constexpr Promptly = 3s;
 
+    static auto constexpr RequestId = char{ 6 };
+    static auto constexpr CancelId = char{ 8 };
+
     void TearDown() override
     {
         if (remote_ != TR_BAD_SOCKET)
@@ -55,6 +58,7 @@ protected:
         auto sockets = std::array<evutil_socket_t, 2>{};
         ASSERT_EQ(0, evutil_socketpair(TR_IF_WIN32(AF_INET, AF_UNIX), SOCK_STREAM, 0, std::data(sockets)));
         ASSERT_EQ(0, evutil_make_socket_nonblocking(sockets[0]));
+        ASSERT_EQ(0, evutil_make_socket_nonblocking(sockets[1]));
         remote_ = static_cast<tr_socket_t>(sockets[1]);
 
         session_->run_in_session_thread(
@@ -89,6 +93,40 @@ protected:
         sendMessage(4, std::string{ '\0', '\0', '\0', static_cast<char>(piece) });
     }
 
+    void sendUnchoke() const
+    {
+        sendMessage(1, {});
+    }
+
+    // How many messages of this type the client has sent, not counting its handshake.
+    [[nodiscard]] size_t countReceived(char const id)
+    {
+        auto buf = std::array<char, 4096>{};
+        for (;;)
+        {
+            auto const n = recv(remote_, std::data(buf), std::size(buf), 0);
+            if (n <= 0)
+            {
+                break;
+            }
+            received_.append(std::data(buf), static_cast<size_t>(n));
+        }
+
+        static auto constexpr HandshakeLen = size_t{ 68U };
+        auto count = size_t{};
+        for (auto pos = HandshakeLen; pos + 4U < std::size(received_);)
+        {
+            auto len = size_t{};
+            for (size_t i = 0U; i < 4U; ++i)
+            {
+                len = (len << 8U) | static_cast<uint8_t>(received_[pos + i]);
+            }
+            count += len != 0U && received_[pos + 4U] == id ? 1U : 0U;
+            pos += 4U + len;
+        }
+        return count;
+    }
+
     [[nodiscard]] static bool isInterested(tr_torrent const* const tor)
     {
         auto const peers = tr_peerMgrPeerStats(tor);
@@ -110,6 +148,7 @@ private:
         EXPECT_EQ(static_cast<int>(std::size(bytes)), send(remote_, std::data(bytes), std::size(bytes), 0));
     }
 
+    std::string received_;
     tr_socket_t remote_ = TR_BAD_SOCKET;
 };
 
@@ -157,6 +196,32 @@ TEST_F(PeerMsgsTest, staysUninterestedInPiecesItDoesNotWant)
     sendHave(1U);
 
     EXPECT_FALSE(waitFor([tor]() { return isInterested(tor); }, 1s));
+}
+
+TEST_F(PeerMsgsTest, sequentialDownloadStartsWithSeveralRequests)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+
+    sendHaveAll();
+    sendUnchoke();
+
+    EXPECT_TRUE(waitFor([this]() { return countReceived(RequestId) >= 4U; }, 1s));
+}
+
+TEST_F(PeerMsgsTest, sequentialDownloadWaitsLongerForPeerThatTimedOut)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    tor->set_sequential_download(true);
+    connectPeer(tor);
+
+    sendHaveAll();
+    sendUnchoke();
+    ASSERT_TRUE(waitFor([this]() { return countReceived(CancelId) != 0U; }, 6s));
+
+    auto const n_cancels = countReceived(CancelId);
+    EXPECT_FALSE(waitFor([this, n_cancels]() { return countReceived(CancelId) > n_cancels; }, 5s));
 }
 
 } // namespace tr::test
